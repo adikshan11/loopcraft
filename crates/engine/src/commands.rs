@@ -211,7 +211,7 @@ pub const CORE: &[Command] = &[
         "New automation clip",
         "",
         "",
-        "target ({type: channel-volume|channel-pan|channel-param|insert-volume|insert-pan|effect-mix|effect-param|tempo, channel (id) | insert, slot?, param? (index)}; tempo spans 10–522 BPM; a stretched audio clip under it follows the curve), name?, points? ([[tick, value 0–1], …]; else flat, a new target at its present value), place? (also put it on the first free playlist track)",
+        "target ({type: channel-volume|channel-pan|channel-param|insert-volume|insert-pan|effect-mix|effect-param|tempo, channel (id) | insert, slot?, param? (index)}; tempo spans 10–522 BPM; a stretched audio clip under it follows the curve), name?, points? ([[tick, value 0–1], …]; else flat, a new target at its present value, over the playlist's time selection, else the song), song? (true: over the song even with time selected), place? (also put it on the first free playlist track)",
         automation_add,
     ),
     cmd("automation.points", "Set automation points", "", "", "automation, points ([[tick, value 0–1], …])", automation_points),
@@ -1339,10 +1339,16 @@ pub(crate) fn automation_add(s: &mut Session, p: &Value) -> Result<Value> {
     // making the clip changes nothing yet.
     let (described, level) = describe_target(project, &target)?;
     let level = level.unwrap_or(0.8);
-    // The song in whole bars, four at least.
-    let bars = project.bars();
-    let bars = bars.ceil(project.song_len()).max(bars.bar_tick(4)).min(MAX_TICK);
-    let points = if p.get("points").is_some() { points_of(p)? } else { [0, bars].map(|tick| AutoPoint::at(tick, level.clamp(0.0, 1.0))).to_vec() };
+    // A flat clip spans the playlist's time selection, else the song in whole bars, four at least.
+    let time = s.view.arrange.time.filter(|(start, end)| end > start && p.get("points").is_none() && flag(p, "song") != Some(true));
+    let (start, len) = time.map_or_else(
+        || {
+            let bars = project.bars();
+            (0, bars.ceil(project.song_len()).max(bars.bar_tick(4)).min(MAX_TICK))
+        },
+        |(start, end)| (start, end - start),
+    );
+    let points = if p.get("points").is_some() { points_of(p)? } else { [0, len].map(|tick| AutoPoint::at(tick, level.clamp(0.0, 1.0))).to_vec() };
     let name = text(p, "name").map_or(described, |n| n.chars().take(64).collect());
     let project = s.edit();
     project.automation.push(AutomationClip { name, target, points, ..AutomationClip::default() });
@@ -1350,7 +1356,12 @@ pub(crate) fn automation_add(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = json!({"automation": i});
     if flag(p, "place") == Some(true) {
         let track = free_track(project);
-        out["clip"] = playlist_add_clip(s, &json!({"automation": i, "track": track, "start": 0}))?["clip"].clone();
+        // Over a time selection, the clip is exactly as long as the selection.
+        let mut clip = json!({"automation": i, "track": track, "start": start});
+        if time.is_some() {
+            clip["len"] = json!(len);
+        }
+        out["clip"] = playlist_add_clip(s, &clip)?["clip"].clone();
     }
     Ok(out)
 }

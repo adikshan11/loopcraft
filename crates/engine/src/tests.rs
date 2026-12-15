@@ -462,6 +462,45 @@ fn automation_commands() {
 }
 
 #[test]
+fn new_automation_spans_the_time_selection() {
+    let mut s = Session::default();
+    run(&mut s, "mixer.set", json!({"insert": 2, "volume": 0.5}));
+    let target = json!({"type": "insert-volume", "insert": 2});
+    let level = crate::commands::describe_target(&s.project, &crate::commands::parse_target(&json!({"target": target})).unwrap()).unwrap().1.unwrap();
+    // Bars 5 and 6 selected: from the start of bar 5 to the start of bar 7.
+    let (bar5, bar7) = (4 * 384, 6 * 384);
+    run(&mut s, "playlist.selectTime", json!({"start": bar5, "end": bar7}));
+    let (clips, automation) = (s.project.clips.len(), s.project.automation.len());
+    let made = run(&mut s, "automation.add", json!({"target": target, "place": true}));
+    let clip = &s.project.clips[made["clip"].as_u64().unwrap() as usize];
+    assert_eq!((clip.start, clip.len, clip.offset), (bar5, bar7 - bar5, 0), "one clip over the selection");
+    let points: Vec<_> = s.project.automation[made["automation"].as_u64().unwrap() as usize].points.iter().map(|p| (p.tick, p.value)).collect();
+    assert_eq!(points, [(0, level), (bar7 - bar5, level)], "flat at where the fader stands");
+    // One undo takes the curve and its placement.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((s.project.clips.len(), s.project.automation.len()), (clips, automation));
+    // A selection shorter than a bar still bounds the clip.
+    run(&mut s, "playlist.selectTime", json!({"start": bar5, "end": bar5 + 96}));
+    let made = run(&mut s, "automation.add", json!({"target": target, "place": true}));
+    assert_eq!(s.project.clips[made["clip"].as_u64().unwrap() as usize].len, 96);
+    // Explicit points and `song` keep to the song; so does no selection.
+    for (selected, p) in [
+        (true, json!({"target": target, "place": true, "song": true})),
+        (true, json!({"target": target, "place": true, "points": [[0, 0.5], [768, 0.5]]})),
+        (false, json!({"target": target, "place": true})),
+    ] {
+        run(&mut s, "playlist.selectTime", if selected { json!({"start": bar5, "end": bar7}) } else { json!({}) });
+        let made = run(&mut s, "automation.add", p.clone());
+        let clip = &s.project.clips[made["clip"].as_u64().unwrap() as usize];
+        assert_eq!(clip.start, 0, "{p}");
+        assert!(clip.len >= 768, "{p}");
+    }
+    let last = s.project.automation.last().unwrap();
+    // The short clip in bar 5 makes the song five bars long.
+    assert_eq!(last.points.last().map(|p| p.tick), Some(5 * 384), "the song in whole bars");
+}
+
+#[test]
 fn an_automation_clips_star_stays_with_it() {
     let mut s = Session::default();
     for name in ["First", "Second"] {

@@ -559,8 +559,9 @@ fn write(s: &mut Session, target: &Target, level: f32, before: Option<f32>, song
     let level = level.clamp(0.0, 1.0);
     if !s.project.automation.iter().any(|a| a.target == *target) {
         let flat = before.unwrap_or(level).clamp(0.0, 1.0);
-        // (Flat, and as long as `automation.add` makes a new clip.)
-        automation_add(s, &json!({"target": target, "place": true}))?;
+        // (Flat, and as long as `automation.add` makes a new clip over the song: a take may go on
+        // past any time selection.)
+        automation_add(s, &json!({"target": target, "place": true, "song": true}))?;
         if let Some(points) = s.edit().automation.last_mut().map(|clip| &mut clip.points) {
             points.iter_mut().for_each(|point| point.value = flat);
         }
