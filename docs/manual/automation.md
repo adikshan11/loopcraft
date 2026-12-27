@@ -13,9 +13,17 @@ Right-click the control and choose **Create automation clip**:
 - any knob in an instrument or effect window;
 - the tempo display.
 
-The clip appears on the first free playlist track, as long as the song, flat at the control's
-present value. It is also listed under the patterns at the left of the playlist, from where you can
-place it again; right-click it there to delete it.
+An installed (CLAP or VST3) instrument or effect keeps its knobs in its own editor: in its window in
+LoopCraft, pick one of its parameters under **Automate a parameter…** instead. The list holds the
+parameters the plugin lets a host automate, and fills in once the plugin has loaded. The clip starts
+flat at the parameter's default, and its curve spans the parameter's whole range.
+
+The clip appears on the first free playlist track. A clip for a mixer fader starts flat at the
+fader's current value. If you select a time range in the playlist first, the clip fills that range
+exactly. Selecting from the start of bar 5 to the start of bar 7 gives you a two-bar clip.
+Clear the selection to create a clip from bar 1 that spans the song in whole bars, with a minimum
+of four bars. The clip is also listed under the patterns at the left of the playlist, where you can
+place it again or right-click it to delete it.
 
 **Add ▸ Automation for last tweaked parameter** does the same for whatever you moved last.
 **Tools ▸ Last tweaked** shows which parameter that is.
@@ -113,6 +121,10 @@ Links are saved with the project. Controller moves are not undo steps.
 - Instrument knobs, channel pitch and channel note settings under automation change from note to
   note, not inside a held note.
 - Automation is read once per audio block.
+- An installed plugin is sent its automated parameters as each audio block starts, while the song
+  plays, in the blocks it processes: switched off, or held by its editor, it is sent nothing. Where
+  no clip plays it keeps the value the last clip left. A MIDI controller or a control-surface control
+  cannot be linked to its parameters; a Peak or Envelope Controller can drive one.
 - A tempo curve moves the song and its export. An audio clip of a sampler stretched to tempo follows
   the curve; notes that play a stretched sampler, and a looping or reversed one, keep the stored tempo.
 - A [Peak Controller](effects.md#peak-controller) and an [Envelope Controller](effects.md#envelope-controller)

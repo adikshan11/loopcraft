@@ -466,7 +466,7 @@ fn new_automation_spans_the_time_selection() {
     let mut s = Session::default();
     run(&mut s, "mixer.set", json!({"insert": 2, "volume": 0.5}));
     let target = json!({"type": "insert-volume", "insert": 2});
-    let level = crate::commands::describe_target(&s.project, &crate::commands::parse_target(&json!({"target": target})).unwrap()).unwrap().1.unwrap();
+    let level = crate::commands::describe(&s, &crate::commands::parse_target(&json!({"target": target})).unwrap()).unwrap().1.unwrap();
     // Bars 5 and 6 selected: from the start of bar 5 to the start of bar 7.
     let (bar5, bar7) = (4 * 384, 6 * 384);
     run(&mut s, "playlist.selectTime", json!({"start": bar5, "end": bar7}));
