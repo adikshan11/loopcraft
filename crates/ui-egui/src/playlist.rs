@@ -76,6 +76,9 @@ const TOOLS: [(Tool, &str, &str); 6] = [
 enum Drag {
     /// Moving: the pointer's distance in ticks from the clip start.
     Move { clip: usize, grab: f32 },
+    /// Shift+V: carrying off a copy of a pattern clip that gets its own pattern where it is let
+    /// go (`to`: the start and track it would land on), as one step.
+    Unique { clip: usize, grab: f32, to: Option<(u32, usize)> },
     /// Resizing from the start (`left`: what the clip plays stays where it is) or from the end.
     Resize { clip: usize, left: bool },
     /// Stretching an audio clip by its end: what it plays stays, and takes longer or shorter.
@@ -1420,7 +1423,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         grid,
         Sense::click_and_drag(),
         &format!(
-            "{hint}. Alt: off the grid. Right-click deletes a clip, Alt+right-click opens its menu. Shift+click adds to the selection, Shift+drag copies, Ctrl+click slices, Ctrl+drag on empty space selects. On an audio clip Shift+drag on its end stretches it and Ctrl+Alt+drag slides what it plays. Ctrl+X, C, V cut, copy and paste; Ctrl+B duplicates, Ctrl+E splits at the playhead, Ctrl+F crossfades"
+            "{hint}. Alt: off the grid. Right-click deletes a clip, Alt+right-click opens its menu. Shift+click adds to the selection, Shift+drag copies, Ctrl+click slices, Ctrl+drag on empty space selects. On an audio clip Shift+drag on its end stretches it and Ctrl+Alt+drag slides what it plays. Ctrl+X, C, V cut, copy and paste; Ctrl+B duplicates, Ctrl+E splits at the playhead, Ctrl+F crossfades; Ctrl+Enter selects the time of the selected clips, else of the view"
         ),
     );
     // The grid is a drawing: a screen reader is told what is on it, and of each clip in sight as an item of a list.
@@ -1622,6 +1625,10 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                     Some(left) => Drag::Resize { clip: i, left },
                     // Ctrl+Alt slides what an audio or automation clip plays under it.
                     None if ctrl && alt && slips => Drag::Slip { clip: i, grab: tick_of(origin.x), offset: c.offset },
+                    // Shift+V leaves the clip and its pattern alone: the copy is made where it is let go.
+                    None if shift && ui.input(|i| i.key_down(Key::V)) && matches!(c.source, ClipSource::Pattern { .. }) => {
+                        Drag::Unique { clip: i, grab, to: None }
+                    }
                     None if shift => {
                         // Shift-drag leaves the clip where it is and carries off a copy.
                         let copy = app.clip_command("playlist.duplicateClip", json!({"clip": i})).and_then(|v| v["clip"].as_u64()).map_or(i, |n| n as usize);
@@ -1694,6 +1701,14 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                     None => {}
                 }
             }
+            Drag::Unique { clip, grab, .. } => {
+                if let Some(c) = project.clips.get(clip) {
+                    let to = (nearest(pos.x - grab * ppt), lane_of(pos.y).unwrap_or(c.track));
+                    let ghost = clip_rect(&loopcraft_project::Clip { start: to.0, track: to.1, ..c.clone() });
+                    g.rect_stroke(ghost, 2.0, line(t::ACCENT()), StrokeKind::Inside);
+                    app.playlist.drag = Some(Drag::Unique { clip, grab, to: Some(to) });
+                }
+            }
             Drag::Resize { clip, left } => {
                 if let Some(c) = project.clips.get(clip) {
                     let (at, least) = (nearest(pos.x), snap_to.min(c.len));
@@ -1762,6 +1777,12 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
     }
     if resp.drag_stopped() {
+        if let Some(Drag::Unique { clip, to: Some((start, track)), .. }) = app.playlist.drag {
+            let made = app.clip_command("playlist.duplicateUnique", json!({"clip": clip, "start": start, "track": track}));
+            if let Some(copy) = made.and_then(|v| v["clip"].as_u64()) {
+                app.playlist.selected = vec![copy as usize];
+            }
+        }
         app.playlist.drag = None;
     }
     // A click with the delete tool takes the clip under it; its drags are swept with the right button's, below.
@@ -2137,6 +2158,11 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         if !group.is_empty() && pressed(Modifiers::COMMAND, Key::E) {
             app.clip_command("playlist.split", json!({"clips": group, "tick": playhead, "inSight": true}));
         }
+        // Ctrl+Enter selects the time the selected clips span, else the time in sight.
+        if pressed(Modifiers::COMMAND, Key::Enter) {
+            let (start, end) = (scroll.round(), (scroll + grid.width() / ppt).round());
+            app.exec("playlist.selectSpan", json!({"clips": group, "start": start, "end": end, "inSight": true}));
+        }
         // With Shift the song opens up for what is pasted; without, the clips land at the
         // playhead, on the first selected clip's track or the one under the pointer.
         if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::V) {
@@ -2331,6 +2357,64 @@ mod tests {
     }
 
     #[test]
+    fn shift_v_drag_drops_a_copy_with_its_own_pattern() {
+        let mut session = Session::default();
+        session.view.browser = false;
+        for (command, params) in [
+            ("channel.step", json!({"channel": 0, "step": 4})),
+            ("playlist.addClip", json!({"start": 0, "track": 0})),
+            ("playlist.addClip", json!({"start": 384, "track": 1})),
+            ("playlist.setClip", json!({"clip": 1, "start": 480, "len": 288, "offset": 96})),
+        ] {
+            session.execute(command, &params).unwrap();
+        }
+        let originals = session.project.clips.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 860.0)).build_eframe(|_| LoopcraftApp::new(session).with_control(rx));
+        let mut send = |method: &str, params: Value| {
+            let (reply, replies) = std::sync::mpsc::channel();
+            tx.send(ControlRequest::new(method, params, reply)).unwrap();
+            for _ in 0..24 {
+                for event in h.state_mut().take_synthetic_input() {
+                    h.event(event);
+                }
+                h.step();
+            }
+            let reply = replies.try_recv().unwrap();
+            assert_eq!(reply["ok"], true, "{method}: {reply}");
+            let app = h.state();
+            let rect = |id: &str| app.last_widgets.iter().rev().find(|(widget, _)| widget == id).map_or(Rect::NOTHING, |(_, rect)| *rect);
+            let project = &app.session.project;
+            (project.clips.clone(), project.patterns.len(), app.playlist.selected.clone(), rect("playlist.clip0"), rect("playlist.clip1"))
+        };
+        let (.., top, trimmed) = send("ui.widgets", json!({}));
+        let (at, beat) = (trimmed.center(), View::default().px_per_tick * 96.0);
+        // Four beats later (into the next bar), a track further down.
+        let to = at + vec2(4.0 * beat, trimmed.center().y - top.center().y);
+        let drag = json!({"from": [at.x, at.y], "to": [to.x, to.y], "shift": true});
+
+        // With V held the copy lands with a pattern of its own and the clip's trim: one step.
+        send("ui.key", json!({"key": "V", "shift": true, "action": "down"}));
+        let (clips, patterns, selected, ..) = send("ui.drag", drag.clone());
+        send("ui.key", json!({"key": "V", "shift": true, "action": "up"}));
+        let copy = loopcraft_project::Clip { source: ClipSource::Pattern { index: 1 }, start: 864, track: 2, ..originals[1].clone() };
+        assert_eq!((&clips[..2], &clips[2], clips.len(), patterns, selected), (&originals[..], &copy, 3, 2, vec![2]));
+        let (clips, patterns, ..) = send("engine.execute", json!({"command": "edit.undo"}));
+        assert_eq!((clips, patterns), (originals.clone(), 1), "one undo takes the clip and the pattern");
+
+        // A locked track turns the drop away and nothing is left behind.
+        send("engine.execute", json!({"command": "playlist.track", "params": {"track": 2, "locked": true}}));
+        send("ui.key", json!({"key": "V", "shift": true, "action": "down"}));
+        let (clips, patterns, ..) = send("ui.drag", drag.clone());
+        send("ui.key", json!({"key": "V", "shift": true, "action": "up"}));
+        assert_eq!((&clips, patterns), (&originals, 1));
+
+        // Shift alone still drags a copy that shares the pattern.
+        let (clips, patterns, ..) = send("ui.drag", drag);
+        assert_eq!((clips.len(), patterns, &clips[2].source), (3, 1, &ClipSource::Pattern { index: 0 }));
+    }
+
+    #[test]
     fn shift_q_quantizes_only_selected_group_members() {
         let mut rig = crate::rig::Rig::with(Session::default(), 0.1);
         for (track, start) in [(0, 22), (1, 50)] {
@@ -2393,6 +2477,33 @@ mod tests {
         rig.run("edit.undo", json!({}));
         rig.pick(on_time, "playlist.ruler.menu", "insertSilence");
         assert_eq!(spans(&rig), [(0, 0, 768), (1, 1152, 384), (0, 1152, 768)], "the sustained clip in two");
+    }
+
+    #[test]
+    fn ctrl_enter_selects_the_time_of_the_selected_clips_else_the_time_in_sight() {
+        let mut session = Session::default();
+        session.view.browser = false;
+        session.execute("playlist.addClip", &json!({"track": 0, "start": 96, "len": 192})).unwrap();
+        session.execute("playlist.addClip", &json!({"track": 2, "start": 240, "len": 96})).unwrap();
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        let state = |rig: &crate::rig::Rig| {
+            let app = rig.app();
+            (app.session.view.arrange.time, app.session.loop_range, app.playlist.selected.clone(), app.playlist.px_per_tick, app.session.history().0.len())
+        };
+        rig.h.state_mut().playlist.selected = vec![0, 1];
+        rig.send("ui.move", json!({"id": "playlist.grid"}));
+        let (.., zoom, undo) = state(&rig);
+        rig.send("ui.key", json!({"key": "Enter", "ctrl": true}));
+        assert_eq!(state(&rig), (Some((96, 336)), None, vec![0, 1], zoom, undo), "the clips' span; the clips, zoom and loop stay");
+        rig.run("playlist.loopSelection", json!({}));
+        assert_eq!(rig.app().session.loop_range, Some((96, 336)));
+
+        // With no clips selected, the time in sight.
+        let (width, undo) = (rig.rect("playlist.grid").width(), state(&rig).4);
+        let view = &mut rig.h.state_mut().playlist;
+        (view.selected, view.scroll, view.px_per_tick) = (Vec::new(), 384.0, width / 768.0);
+        rig.send("ui.key", json!({"key": "Enter", "ctrl": true}));
+        assert_eq!(state(&rig), (Some((384, 1152)), Some((96, 336)), vec![], width / 768.0, undo), "no undo step");
     }
 
     #[test]
