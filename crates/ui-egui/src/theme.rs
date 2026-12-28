@@ -395,22 +395,18 @@ mod tests {
         let channel: fn(&mut Rig) = |rig| rig.click_at(rig.rect("rack.0.name").center(), serde_json::json!({"button": "secondary"}));
         for theme in [Theme::Charcoal, Theme::Dark, Theme::Light] {
             for (open, entry) in [(file, "menu.file.openZip"), (channel, "rack.0.menu.rename")] {
-                let drawn = [egui::Theme::Dark, egui::Theme::Light].map(|system| {
+                let drawn = [(egui::Theme::Dark, Mode::Dark), (egui::Theme::Light, Mode::Light)].map(|(system, mode)| {
                     let mut session = loopcraft_engine::Session::default();
                     session.view.theme = theme;
                     let mut rig = Rig::with(session, 0.25);
-                    let frames = |rig: &mut Rig| {
-                        for _ in 0..3 {
-                            rig.h.input_mut().system_theme = Some(system);
-                            rig.frames(1);
-                        }
-                    };
-                    frames(&mut rig);
+                    let input = rig.h.input_mut();
+                    input.system_theme = Some(system);
+                    input.events.push(egui::Event::SystemTheme(system));
+                    rig.frames(3);
                     open(&mut rig);
-                    frames(&mut rig);
+                    rig.frames(3);
                     assert!(rig.has(entry), "{theme:?} with the system {system:?}: {entry} shows");
-                    // The mode reached egui, as a system in that mode would send it.
-                    assert_eq!(rig.h.ctx.input(|input| input.raw.system_theme), Some(system));
+                    assert_eq!(craft::ui::runtime::env::system_appearance(&rig.h.ctx).appearance.mode, Some(mode));
                     rig.painted()
                 });
                 assert!(drawn[0] == drawn[1], "{theme:?}: the menu bar and the menu with {entry} draw alike whatever mode the system is in");
