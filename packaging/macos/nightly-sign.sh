@@ -39,6 +39,7 @@ mac_nightly_cpu "$ARCH" >/dev/null || mac_nightly_die 'expected --arch aarch64 o
 NAME="$(basename -- "$INPUT")"
 [[ "$NAME" == *"-macos-$ARCH-nightly.zip" ]] || mac_nightly_die 'archive architecture differs from --arch'
 VERSION="$(mac_nightly_version_from_asset "$NAME")" || mac_nightly_die 'the input is not a prepared Nightly archive name'
+[[ "$NAME" == *"-macos-$ARCH-nightly.zip" ]] || mac_nightly_die 'archive architecture differs from --arch'
 [[ "$(basename -- "$OUTPUT")" == "$NAME" ]] || mac_nightly_die 'the output must keep the archive name'
 [[ -f "$INPUT" && ! -L "$INPUT" ]] || mac_nightly_die 'the input must be a regular file'
 [[ ! -e "$OUTPUT" && ! -L "$OUTPUT" ]] || mac_nightly_die 'refusing to replace an existing output'
