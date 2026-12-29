@@ -185,6 +185,20 @@ pub mod additive {
     pub const RELEASE: usize = 10;
 }
 
+/// Piano parameter indexes.
+pub mod piano {
+    /// How bright a note struck at full velocity is: 0 mellow, 1 bright.
+    pub const TONE: usize = 0;
+    /// How much darker a soft note is than a hard one: 0 every note as bright as the hardest.
+    pub const TOUCH: usize = 1;
+    /// How loud the hammer's knock is at the start of a note.
+    pub const HAMMER: usize = 2;
+    /// Seconds a held middle C takes to die away; lower notes ring longer, higher ones shorter.
+    pub const DECAY: usize = 3;
+    /// Seconds a note takes to fall silent once it is let go.
+    pub const RELEASE: usize = 4;
+}
+
 /// SoundFont Player parameter indexes.
 pub mod soundfont {
     /// The preset's place in the file, ordered by bank and program.
@@ -199,7 +213,8 @@ pub mod soundfont {
 
 /// Slicer parameter indexes. Slice `n` plays on key `ROOT_KEY + n`.
 pub mod slicer {
-    /// 0 cuts the sample into `SLICES` equal parts, 1 at its transients.
+    /// 0 cuts the sample into `SLICES` equal parts, 1 at its transients, 2 at the markers its
+    /// file holds (at its transients when it holds none).
     pub const MODE: usize = 0;
     pub const SLICES: usize = 1;
     /// How weak a transient still starts a slice: 0 keeps the strongest only, 1 all of them.
@@ -271,7 +286,7 @@ pub mod bass_line {
 }
 
 /// Drum Machine parameter indexes. Its pieces play on the keys from [`super::ROOT_KEY`] up, in the
-/// order of [`PIECES`], and again every `PIECES.len()` keys above and below.
+/// order of `PIECES`, and again every `PIECES.len()` keys above and below.
 pub mod drum_machine {
     pub const KICK_TUNE: usize = 0;
     pub const KICK_DECAY: usize = 1;
@@ -332,11 +347,13 @@ pub mod drum_pads {
 
 /// Convolution Reverb parameter indexes.
 pub mod convolution {
-    /// Which synthesised space: room, hall, plate or spring.
+    /// Which synthesised space: room, hall, plate or spring. A response loaded from a file
+    /// ([`super::Plugin::sample`]) plays instead, and this one when that file cannot be read.
     pub const IMPULSE: usize = 0;
     /// How far apart the early reflections lie and how slowly the tail builds.
     pub const SIZE: usize = 1;
-    /// Seconds until the tail has fallen by 60 dB, which is also where the response ends.
+    /// Seconds until the tail has fallen by 60 dB, which is also where the response ends. A
+    /// response from a file is cut there, fading out over its last tenth.
     pub const DECAY: usize = 2;
     pub const PRE_DELAY: usize = 3;
     /// Filters on the reverberated signal; at the end of its range a cut is out of the path.
@@ -493,6 +510,28 @@ pub mod peak_controller {
     pub const AMOUNT: usize = 3;
     /// Whether the effect silences what passes through it (a track that is only there to be listened to).
     pub const MUTE: usize = 4;
+}
+
+/// Envelope Controller parameter indexes.
+pub mod envelope_controller {
+    /// The envelope a note starts: ms for attack, decay and release, 0..1 for sustain.
+    pub const ATTACK: usize = 0;
+    pub const DECAY: usize = 1;
+    pub const SUSTAIN: usize = 2;
+    pub const RELEASE: usize = 3;
+    /// Where the linked parameter stands while no note plays, on its 0..1 scale.
+    pub const BASE: usize = 4;
+    /// How far the top of the envelope moves it from there: down when negative.
+    pub const AMOUNT: usize = 5;
+    /// What starts the envelope: 0 every note that plays (the pattern's), 1 the notes of [`CHANNEL`].
+    pub const TRIGGER: usize = 6;
+    /// The channel rack's channel whose notes start it, counted from 1; 0 is none (its channel
+    /// was deleted). It follows its channel when the rack is edited ([`crate::Project::follow_channels`]).
+    pub const CHANNEL: usize = 7;
+    /// The furthest row [`CHANNEL`] reaches: the last of the longest rack a project holds
+    /// ([`crate::MAX_CHANNELS`], 2^24), every row up to it a whole number exactly and, divided by a
+    /// power of two, a curve level of its own exactly.
+    pub const MAX_CHANNEL: f32 = crate::MAX_CHANNELS as f32;
 }
 
 /// Loudness Meter parameter indexes, and what it reports.
@@ -856,6 +895,14 @@ const ADDITIVE: &[ParamDesc] = &[
     ENVELOPE[3],
 ];
 
+const PIANO: &[ParamDesc] = &[
+    p("tone", "Tone", 0.0, 1.0, 0.5),
+    p("touch", "Velocity tone", 0.0, 1.0, 0.6),
+    p("hammer", "Hammer", 0.0, 1.0, 0.4),
+    p("decay", "Decay", 0.5, 20.0, 8.0),
+    p("release", "Release", 0.02, 4.0, 0.3),
+];
+
 const SOUND_FONT: &[ParamDesc] = &[
     p("preset", "Preset", 0.0, 255.0, 0.0),
     choice("envelope", "Envelope", &["From file", "Custom"], 0.0),
@@ -866,7 +913,7 @@ const SOUND_FONT: &[ParamDesc] = &[
 ];
 
 const SLICER: &[ParamDesc] = &[
-    choice("mode", "Slice at", &["Equal parts", "Transients"], 0.0),
+    choice("mode", "Slice at", &["Equal parts", "Transients", "Markers"], 0.0),
     p("slices", "Slices", 1.0, 64.0, 16.0),
     p("sensitivity", "Sensitivity", 0.0, 1.0, 0.5),
     p("fade", "Fade (ms)", 0.0, 50.0, 2.0),
@@ -1003,6 +1050,17 @@ const PEAK_CONTROLLER: &[ParamDesc] = &[
     choice("mute", "Mute", OFF_ON, 0.0),
 ];
 
+const ENVELOPE_CONTROLLER: &[ParamDesc] = &[
+    p("attack", "Attack (ms)", 0.0, 2000.0, 5.0),
+    p("decay", "Decay (ms)", 1.0, 5000.0, 200.0),
+    p("sustain", "Sustain", 0.0, 1.0, 0.5),
+    p("release", "Release (ms)", 1.0, 5000.0, 200.0),
+    p("base", "Base", 0.0, 1.0, 0.0),
+    p("amount", "Amount", -1.0, 1.0, 1.0),
+    choice("trigger", "Trigger", &["Pattern", "Channel"], 0.0),
+    p("channel", "Channel", 0.0, envelope_controller::MAX_CHANNEL, 1.0),
+];
+
 const LOUDNESS: &[ParamDesc] = &[p("target", "Target (LUFS)", -36.0, 0.0, -14.0)];
 
 const TUNER: &[ParamDesc] = &[p("reference", "A (Hz)", 415.0, 466.0, 440.0)];
@@ -1123,6 +1181,8 @@ pub enum PluginKind {
     ToneGen,
     PeakController,
     DrumPads,
+    EnvelopeController,
+    Piano,
     /// An instrument of another maker's, installed on the computer ([`Plugin::hosted`]).
     HostedInstrument,
     /// An effect of another maker's, installed on the computer ([`Plugin::hosted`]).
@@ -1182,6 +1242,8 @@ impl PluginKind {
         PluginKind::ToneGen,
         PluginKind::PeakController,
         PluginKind::DrumPads,
+        PluginKind::EnvelopeController,
+        PluginKind::Piano,
     ];
 
     pub fn is_generator(self) -> bool {
@@ -1204,14 +1266,31 @@ impl PluginKind {
                 | Strings
                 | ToneGen
                 | DrumPads
+                | Piano
                 | HostedInstrument
         )
+    }
+
+    /// A controller (the Peak and Envelope Controllers), which drives what its slot links to
+    /// ([`crate::EffectSlot::link`]): the indexes of its base and amount. `None` for any other kind.
+    pub fn controller(self) -> Option<(usize, usize)> {
+        match self {
+            PluginKind::PeakController => Some((peak_controller::BASE, peak_controller::AMOUNT)),
+            PluginKind::EnvelopeController => Some((envelope_controller::BASE, envelope_controller::AMOUNT)),
+            _ => None,
+        }
     }
 
     /// Whether the plugin plays the file named by [`Plugin::sample`] (and is silent without it).
     /// The Drum Pads play the files of [`Plugin::samples`] instead: [`Plugin::files`] is both.
     pub fn takes_sample(self) -> bool {
         matches!(self, PluginKind::Sampler | PluginKind::SoundFont | PluginKind::Slicer | PluginKind::Granular)
+    }
+
+    /// Whether [`Plugin::sample`] names a file the plugin plays: those of [`PluginKind::takes_sample`],
+    /// and the Convolution Reverb's impulse response, which has a synthesised one without it.
+    pub fn takes_file(self) -> bool {
+        self.takes_sample() || self == PluginKind::Convolution
     }
 
     /// Whether the plugin plays files ([`Plugin::files`]) and is silent without them.
@@ -1270,6 +1349,8 @@ impl PluginKind {
             PluginKind::ToneGen => "Noise & Tone",
             PluginKind::PeakController => "Peak Controller",
             PluginKind::DrumPads => "Drum Pads",
+            PluginKind::EnvelopeController => "Envelope Controller",
+            PluginKind::Piano => "Piano",
             PluginKind::HostedInstrument => "Instrument plugin",
             PluginKind::HostedEffect => "Effect plugin",
         }
@@ -1327,6 +1408,8 @@ impl PluginKind {
             PluginKind::ToneGen => "tone-gen",
             PluginKind::PeakController => "peak-controller",
             PluginKind::DrumPads => "drum-pads",
+            PluginKind::EnvelopeController => "envelope-controller",
+            PluginKind::Piano => "piano",
             PluginKind::HostedInstrument => "hosted-instrument",
             PluginKind::HostedEffect => "hosted-effect",
         }
@@ -1387,6 +1470,8 @@ impl PluginKind {
             PluginKind::ToneGen => TONE_GEN,
             PluginKind::PeakController => PEAK_CONTROLLER,
             PluginKind::DrumPads => DRUM_PADS,
+            PluginKind::EnvelopeController => ENVELOPE_CONTROLLER,
+            PluginKind::Piano => PIANO,
             // A hosted plugin's parameters are its own, asked of it while it is loaded.
             PluginKind::HostedInstrument | PluginKind::HostedEffect => &[],
         }
@@ -1428,6 +1513,7 @@ pub struct Plugin {
     #[serde(default)]
     pub params: Vec<f32>,
     /// Sampler, Slicer and Granular: path of the audio file. SoundFont Player: path of the `.sf2` file.
+    /// Convolution Reverb: the audio file it plays as its impulse response; empty for a synthesised one.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sample: String,
     /// Drum Pads: the path of each pad's audio file, by pad; empty for a pad that has none.
@@ -1437,11 +1523,17 @@ pub struct Plugin {
     /// The hosted kinds: which installed plugin this is. Every other kind has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosted: Option<Box<Hosted>>,
+    /// Sampler: it plays only part of its file (a take played from the file it was captured into):
+    /// these of its channels, the first and how many (one, heard on both sides, or two), and no frame
+    /// outside its region, not even to read between two frames. None (and in projects from before
+    /// it): the first two channels, read as they come.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<(u16, u16)>,
 }
 
 impl Plugin {
     pub fn new(kind: PluginKind) -> Self {
-        Plugin { kind, params: kind.params().iter().map(|d| d.default).collect(), sample: String::new(), samples: Vec::new(), hosted: None }
+        Plugin { kind, params: kind.params().iter().map(|d| d.default).collect(), sample: String::new(), samples: Vec::new(), hosted: None, part: None }
     }
 
     /// The installed plugin `hosted`, as an instrument or as an effect.
@@ -1455,15 +1547,16 @@ impl Plugin {
         self.hosted.as_deref().map_or(self.kind.label(), |h| h.name.as_str())
     }
 
-    /// Every file the plugin plays: [`Plugin::sample`] of a kind that takes one, and the pads' of the Drum Pads.
+    /// Every file the plugin plays: [`Plugin::sample`] of a kind that takes one ([`PluginKind::takes_file`]),
+    /// and the pads' of the Drum Pads.
     pub fn files(&self) -> impl Iterator<Item = &String> {
-        let one = self.kind.takes_sample().then_some(&self.sample);
+        let one = self.kind.takes_file().then_some(&self.sample);
         one.into_iter().chain(self.samples.iter().filter(|_| self.kind == PluginKind::DrumPads)).filter(|path| !path.is_empty())
     }
 
     /// [`Plugin::files`], to point them somewhere else.
     pub fn files_mut(&mut self) -> impl Iterator<Item = &mut String> {
-        let (one, pads) = (self.kind.takes_sample(), self.kind == PluginKind::DrumPads);
+        let (one, pads) = (self.kind.takes_file(), self.kind == PluginKind::DrumPads);
         one.then_some(&mut self.sample).into_iter().chain(self.samples.iter_mut().filter(move |_| pads)).filter(|path| !path.is_empty())
     }
 

@@ -34,8 +34,12 @@ fn a_path_that_is_no_file_is_an_error_not_a_read_without_end() {
 fn a_command_that_fails_leaves_the_selection_with_the_project() {
     let mut s = session();
     let (channels, selected) = (s.project.channels.len(), (s.pattern, s.channel, s.insert));
+    // Its own copy of the MIDI file: the random runs beside this one may write over the shared seed files.
+    let song = root().join("regression-song.mid");
+    let bytes = seeds().into_iter().find(|(name, _)| *name == "song.mid").map(|(_, bytes)| bytes).unwrap();
+    std::fs::write(&song, bytes).unwrap();
     // It adds a channel for the take and selects it, then finds the file is no audio.
-    assert!(s.execute("record.import", &json!({"path": root().join("seeds/song.mid").to_string_lossy()})).is_err());
+    assert!(s.execute("record.import", &json!({"path": song.to_string_lossy()})).is_err());
     assert_eq!((s.project.channels.len(), (s.pattern, s.channel, s.insert)), (channels, selected));
     sound(&s).unwrap();
 }
@@ -71,6 +75,31 @@ fn deltas_and_lengths_past_every_range_are_held_not_overflowed() {
     ] {
         run(&mut s, id, p.clone());
         sound(&s).unwrap_or_else(|what| panic!("{id} {p}: {what}"));
+    }
+}
+
+#[test]
+fn duplicating_notes_rounds_up_without_wrapping_back_to_the_first_step() {
+    let mut s = session();
+    let last = loopcraft_project::MAX_TICK;
+    // Both the start and length fit. Rounding the whole span to the next step would pass u32::MAX.
+    for (start, len) in [(0, 1), (last, last)] {
+        run(&mut s, "note.add", json!({"start": start, "key": 60, "len": len}));
+    }
+    run(&mut s, "note.duplicate", json!({}));
+    let notes = &s.project.patterns[s.pattern].notes[&s.project.channels[s.channel].id];
+    assert_eq!((notes[2].start, notes[3].start), (last, last));
+    sound(&s).unwrap();
+}
+
+#[test]
+fn mixer_track_renders_reject_non_object_arguments() {
+    let mut s = session();
+    let before = s.project.clone();
+    let steps = s.history().0.len();
+    for bad in [json!([]), json!("tracks"), json!(3), json!(false)] {
+        assert!(matches!(s.execute("mixer.renderTracks", &bad), Err(loopcraft_engine::Error::BadParam(_))));
+        assert!(s.project == before && !s.jobs.busy() && s.history().0.len() == steps);
     }
 }
 

@@ -5,7 +5,7 @@
 use super::tests::biggest_step;
 use super::tests_more::rms;
 use super::*;
-use loopcraft_project::{AutoPoint, AutomationClip, Channel, Clip, EffectSlot, PPQ, Plugin, PluginKind, TEMPO_RANGE, convolution as cv, sampler};
+use loopcraft_project::{AudioProps, AutoPoint, AutomationClip, Channel, Clip, EffectSlot, PPQ, Plugin, PluginKind, TEMPO_RANGE, convolution as cv, sampler};
 
 const SR: u32 = 48000;
 /// The sample: a click on each of eight beats at 100 BPM, at 24 kHz.
@@ -24,7 +24,7 @@ fn song(quality: f32, ramp: Option<(f32, f32)>) -> (Project, Arc<SampleBank>) {
     for (param, value) in [(sampler::STRETCH, 1.0), (sampler::TEMPO, 100.0), (sampler::QUALITY, quality)] {
         assert!(plugin.set(param, value));
     }
-    let ch = p.add_channel(Channel { plugin, volume: 1.0, ..Channel::default() });
+    let ch = p.add_channel(Channel { plugin, volume: 1.0, ..Channel::default() }).unwrap();
     p.clips.push(clip(0, 0, BEATS * PPQ, ClipSource::Audio { channel: p.channels[ch].id }));
     if let Some((from, to)) = ramp {
         let value = |bpm: f32| (bpm - TEMPO_RANGE.0) / (TEMPO_RANGE.1 - TEMPO_RANGE.0);
@@ -102,6 +102,52 @@ fn a_stretched_clip_under_a_tempo_ramp_lands_every_beat_on_the_grid() {
         println!("quality {quality}: left at the stored tempo it was {:.0} ms off", before * 1000.0);
         assert!(before > 0.5, "{before}");
     }
+}
+
+#[test]
+fn a_clip_repitched_at_its_length_under_a_tempo_ramp_stays_on_the_grid_apart_from_its_sibling() {
+    // The clip an octave down at its own length, and an unchanged sibling just like it on another track.
+    let (mut p, bank) = song(1.0, Some((60.0, 120.0)));
+    p.clips[0].audio = AudioProps { transpose: -12.0, keep_length: true, ..AudioProps::default() };
+    p.clips.push(Clip { track: 2, audio: AudioProps::default(), ..p.clips[0].clone() });
+    let made = Stretched::build(&p, &bank, &Stretched::default());
+    let channel = p.channels.last().unwrap().id;
+    let (low, plain) = (made.clip(channel, &p.clips[0], 0.0).unwrap().0, made.clip(channel, &p.clips[2], 0.0).unwrap().0);
+    assert!(made.fits(&p, &bank) && !Arc::ptr_eq(low, plain) && low.sample_rate * 2 == plain.sample_rate, "{} {}", low.sample_rate, plain.sample_rate);
+    // Each alone: every click on its beat, the low one at half the frequency of the other's.
+    let alone = |muted: usize| {
+        let mut q = p.clone();
+        q.clips[muted].muted = true;
+        let out = render_offline(Arc::new(q.clone()), bank.clone(), SR, PlayMode::Song, 0.0);
+        let at = out.channels[0].iter().position(|s| s.abs() > 0.1).unwrap();
+        let crossings = out.channels[0][at..at + 40].windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+        (off_the_grid(&out, &q), crossings)
+    };
+    let ((low_off, low_crossings), (plain_off, plain_crossings)) = (alone(2), alone(0));
+    assert!(low_off < 0.002 && plain_off < 0.002, "{low_off} {plain_off} s off");
+    assert!(low_crossings * 3 < plain_crossings * 2, "{low_crossings} against {plain_crossings} crossings");
+}
+
+#[test]
+fn a_sibling_stretched_twice_under_a_tempo_ramp_keeps_its_own_copy() {
+    // Both an octave down where they lie alike: one at its length, one stretched twice and trimmed to the same length.
+    let (mut p, bank) = song(1.0, Some((60.0, 120.0)));
+    p.clips[0].audio = AudioProps { transpose: -12.0, keep_length: true, ..AudioProps::default() };
+    p.clips.push(Clip { track: 2, audio: AudioProps { transpose: -12.0, stretch: 2.0, ..AudioProps::default() }, ..p.clips[0].clone() });
+    let made = Stretched::build(&p, &bank, &Stretched::default());
+    let channel = p.channels.last().unwrap().id;
+    assert!(made.clip(channel, &p.clips[0], 0.0).is_some() && made.clip(channel, &p.clips[2], 0.0).is_none());
+    let alone = |muted: usize| {
+        let mut q = p.clone();
+        q.clips[muted].muted = true;
+        (render_offline(Arc::new(q.clone()), bank.clone(), SR, PlayMode::Song, 0.0), q)
+    };
+    let (out, q) = alone(2);
+    assert!(off_the_grid(&out, &q) < 0.002, "the clip at its length follows the curve");
+    // The stretched one plays the stored tempo's beats twice as far apart, whatever the curve does.
+    let found = clicks(&alone(0).0);
+    let apart = 2.0 * 60.0 / f64::from(sane_tempo(p.tempo));
+    assert!(found.len() >= 4 && found.windows(2).all(|w| (w[1] - w[0] - apart).abs() < 0.01), "{found:?}, {apart} s apart");
 }
 
 #[test]
@@ -209,9 +255,10 @@ fn reverberated(before: (&Project, &Impulses), after: (&Project, &Impulses), swa
 #[test]
 fn a_convolution_reverb_goes_over_to_another_response_without_a_step() {
     let (hall, plate) = (reverberant(&[(cv::IMPULSE, 1.0), (cv::DECAY, 2.0)]), reverberant(&[(cv::IMPULSE, 2.0), (cv::DECAY, 0.6), (cv::SIZE, 0.9)]));
-    let first = Impulses::build(&hall, RATE, &Impulses::default());
-    let second = Impulses::build(&plate, RATE, &first);
-    assert!(second.fits(&plate) && !second.fits(&hall));
+    let first = Impulses::build(&hall, &SampleBank::new(), RATE, &Impulses::default());
+    let second = Impulses::build(&plate, &SampleBank::new(), RATE, &first);
+    let none = SampleBank::new();
+    assert!(second.fits(&plate, &none) && !second.fits(&hall, &none));
     let (old, new) = (reverberated((&hall, &first), (&hall, &first), 0), reverberated((&plate, &second), (&plate, &second), 0));
     // Under the tone, and in its tail at the block where the two responses are furthest apart.
     let apart = |swap: &usize| (new[*swap] - old[*swap - 1]).abs();
@@ -233,7 +280,7 @@ fn a_convolution_reverb_goes_over_to_another_response_without_a_step() {
     }
     // A third response asked for while a fade is under way waits its turn, and nothing breaks.
     let short = reverberant(&[(cv::DECAY, 0.3)]);
-    let third = Impulses::build(&short, RATE, &second);
+    let third = Impulses::build(&short, &SampleBank::new(), RATE, &second);
     let mut chain = fx::FxChain::default();
     let (mut l, mut r) = (vec![0.25f32; 9000], vec![0.25f32; 9000]);
     for (block, (l, r)) in l.chunks_mut(300).zip(r.chunks_mut(300)).enumerate() {
@@ -246,8 +293,8 @@ fn a_convolution_reverb_goes_over_to_another_response_without_a_step() {
 #[test]
 fn the_tail_of_a_convolution_reverb_rings_out_when_only_its_mix_is_turned_down() {
     let (wet, dry) = (reverberant(&[(cv::IMPULSE, 1.0), (cv::DECAY, 2.0)]), reverberant(&[(cv::IMPULSE, 1.0), (cv::DECAY, 2.0), (cv::MIX, 0.0)]));
-    let impulses = Impulses::build(&wet, RATE, &Impulses::default());
-    assert!(impulses.fits(&dry), "the mix asks for no other response");
+    let impulses = Impulses::build(&wet, &SampleBank::new(), RATE, &Impulses::default());
+    assert!(impulses.fits(&dry, &SampleBank::new()), "the mix asks for no other response");
     let rings = reverberated((&wet, &impulses), (&wet, &impulses), 0);
     // The mix goes to nothing a little after the tone has ended: what is in the reverb still comes out.
     let out = reverberated((&wet, &impulses), (&dry, &impulses), 46000);
@@ -293,8 +340,8 @@ fn sound_cost() {
     println!("a 4.8 s clip along a ramp: made in {:.1} ms, checked in {:.3} ms", build.as_secs_f64() * 1000.0, start.elapsed().as_secs_f64() * 1000.0);
     // The reverb while it goes from one response to another, over and over, against one that stays.
     let (hall, plate) = (reverberant(&[(cv::DECAY, 4.0)]), reverberant(&[(cv::DECAY, 3.9)]));
-    let first = Impulses::build(&hall, RATE, &Impulses::default());
-    let second = Impulses::build(&plate, RATE, &first);
+    let first = Impulses::build(&hall, &SampleBank::new(), RATE, &Impulses::default());
+    let second = Impulses::build(&plate, &SampleBank::new(), RATE, &first);
     for fading in [false, true] {
         let (mut l, mut r, mut chain, mut worst) = (sound.channels[0].clone(), sound.channels[0].clone(), fx::FxChain::default(), 0.0f64);
         let start = Instant::now();

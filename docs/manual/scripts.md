@@ -45,8 +45,10 @@ script touches no file except through the commands it runs.
 unclosed repeat or a bad variable name stops it there, with its line number. A command that fails
 while it runs stops it too, and the project goes back to what it was before the script (files the
 script wrote stay written, and the project counts as unsaved). A script that runs is one undo step
-(<kbd>Ctrl</kbd>+<kbd>Z</kbd> takes it all back), unless it says `# undo: each`, or it opens a
-project or saves it under another name: then each command is a step, as it would be by hand.
+(<kbd>Ctrl</kbd>+<kbd>Z</kbd> takes it all back), unless it says `# undo: each`, it opens a
+project or saves it under another name, or it undoes or redoes (`edit.undo`, `edit.redo`,
+`edit.step`): then each command is a step, as it would be by hand, and an undo is no edit of its
+own, so a later `edit.redo` still brings back what it undid.
 
 **Bounds.** A script holds up to 10,000 lines (1 MB), runs at most 100,000 lines and turns of a
 repeat in all, nests repeats 8 deep and runs other scripts 4 deep. Past a bound it stops with an
@@ -54,6 +56,21 @@ error that says which.
 
 `script.check` reads a script without running it: unknown commands, broken JSON and variables used
 before they are set are errors, and a parameter the command does not list is a warning.
+
+## JSON-lines scripts
+
+`loopcraft-cli script` also runs a file ending in `.jsonl` (or `.json`, `.ndjson`): one
+`{"id": "<command>", "params": {...}}` object per line, `params` optional, blank lines and lines
+starting with `#` or `//` skipped. It has none of the language above: no variables, repeats or
+`stop if`. `loopcraft-cli describe <command>` prints a line to start from, with `"<name>"` where a
+value goes; its `params` text says which parameters are needed and which are alternatives.
+
+It holds to the same size limits as a script (1 MiB, 10,000 lines). The whole file is read and
+checked first: a line that is not JSON, or has no `id`, stops it before anything runs. After that
+it is **not** run whole or not at all: the first command that fails stops the script with its line
+number, and what the commands before it did stays done, files they wrote included (a `file.save` or
+`file.export` partway through). Put file outputs last, or use `--save` and `--bounce`, which only
+run once every line has.
 
 ## Recording a macro
 
@@ -71,8 +88,9 @@ step is kept. What a script runs while you record is not recorded twice.
 
 Your scripts are kept in the `scripts` folder of the user data folder
 ([Troubleshooting](troubleshooting.md) says where that is). **Tools ▸ Scripts** lists them: a
-click runs one; when it fails, the Script output window opens on the line that failed.
-**Tools ▸ Scripts ▸ Open scripts folder** shows the folder, where you can edit them in any text
+click runs one; when it fails, the Script output window opens on the line that failed. Give a
+script a key in **Options ▸ Keyboard shortcuts** ([Keyboard shortcuts](interface.md#keyboard-shortcuts))
+and the key runs it the same way. **Tools ▸ Scripts ▸ Open scripts folder** shows the folder, where you can edit them in any text
 editor, copy them from a friend or delete them.
 
 From the command line:
@@ -160,7 +178,7 @@ repeat 999 {
 
 - There is no arithmetic and no `if` beyond `stop if`, which ends the whole script, not a repeat.
 - Variables typed into the prompt last until you close LoopCraft; a script's own end with it.
-- Your scripts cannot be given keyboard shortcuts yet; run them from **Tools ▸ Scripts**.
+- A script's keyboard shortcut is kept by its name: a renamed script needs its key given again.
 - A recorded macro replays commands, not the pointer: a drag that depends on where things were on
   screen replays what it did to the project, which is what you want almost always.
 - **Script output** keeps the last 500 lines, and of an answer longer than 4 KB only its size.

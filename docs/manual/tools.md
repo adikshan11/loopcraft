@@ -1,7 +1,8 @@
 # Tools
 
-What you can do here: have LoopCraft write a riff or a chord progression for you, jump to anything
-with a picker, watch the load on the audio engine, and run the housekeeping macros.
+What you can do here: have LoopCraft write a riff or a chord progression for you, build a control
+surface of your own, jump to anything with a picker, watch the load on the audio engine, and run the
+housekeeping macros.
 
 ## Riff machine
 
@@ -31,6 +32,42 @@ progression, voicing, inversion, octave, bars per chord and velocity. **Write** 
 channel's notes in the pattern with block chords.
 
 ![The Chord progression tool](images/chord-progression.png)
+
+## Control creator
+
+**Tools ▸ Control creator** opens your own control surface: knobs, sliders and buttons that you
+add, name and link to the parameters you want at hand, all in one window. The surface is saved with
+the project.
+
+1. Click **Add knob**, **Add slider** or **Add button**. A new control is named after its kind
+   ("Knob 1") and is linked to nothing yet: it reads *Not linked* and does not move.
+2. Move the parameter you want it to drive (a channel's volume, an instrument or effect knob, a
+   send, the tempo, an effect slot's on/off switch in the mixer…), then right-click the control and choose **Link to …**, which names that last
+   tweaked parameter. The control now shows where the parameter stands, and the line under its name
+   says what it moves.
+3. Drag a knob up and down, or drag or click in a slider's slot: the parameter follows across its
+   whole range. A button switches its parameter between the bottom and the top of its range, which
+   turns an effect slot on and off or a volume all the way up and down. With the keyboard on a
+   knob or slider, the arrow keys move it; on a parameter of choices (a drum's kind, a mode) each
+   press goes to the next choice.
+
+The right-click menu also **Unlink**s the control, **Rename…**s it, makes it a knob, slider or
+button, and **Remove**s it. Each of these, and each move, is an undo step (a drag is one step).
+
+Moving a control counts as tweaking its parameter, so the rest of LoopCraft's linking follows it:
+**Tools ▸ Last tweaked** names it, **Add ▸ Automation for last tweaked parameter** makes a curve for
+it. With **Options ▸ Multilink to controllers** on, move a hardware knob to link it to the parameter.
+If **Auto accept** is off, select **Accept** in the Remote control window to confirm the detected
+knob, or **Cancel** (or close the window) to stop waiting. See [Automation](automation.md). While automation is being
+recorded, a control's moves are written to the curve.
+
+When what a control moves goes away (its channel is deleted, its effect removed), the control
+stays on the surface, linked to nothing, ready to be linked again. When a mixer track or effect
+moves, the link moves with it.
+
+Agents and scripts build the same surface with `surface.add`, `surface.set`, `surface.link`,
+`surface.unlink`, `surface.remove` and `surface.move`; the surface is `project.surface` in
+`engine.inspect`.
 
 ## Pickers
 
@@ -64,9 +101,9 @@ between taps. Taps more than two seconds apart start again.
 
 ## Patterns menu
 
-**New pattern** (<kbd>F4</kbd>), **Find first empty** (<kbd>Shift</kbd>+<kbd>F4</kbd>), **Insert
-one**, **Move up**, **Move down**, **Random color**, **Split by channel** (one new pattern per
-channel that plays in it), **Clone** (<kbd>Ctrl</kbd>+<kbd>B</kbd>), **Delete**, **Clear**, the
+**New pattern**, **Find next empty** (<kbd>F4</kbd>; <kbd>Ctrl</kbd>+<kbd>F4</kbd> without naming),
+**Find first empty** (<kbd>Shift</kbd>+<kbd>F4</kbd>), **Insert one**, **Move up**, **Move down**,
+**Random color**, **Split by channel** (one new pattern per channel that plays in it), **Clone** (<kbd>Ctrl</kbd>+<kbd>B</kbd>), **Delete**, **Clear**, the
 [render commands](files.md#export), **Set time signature** (typed as "3/4"), **Select in playlist**
 and **Open in project browser**.
 
@@ -76,7 +113,7 @@ and **Open in project browser**.
 |---|---|
 | Stop sound (<kbd>Ctrl</kbd>+<kbd>H</kbd>) | Silences everything that is ringing |
 | Reset empty playlist tracks | Resets the tracks that hold no clips |
-| Select unused channels | Selects the channels that are not used |
+| Select unused channels | Selects the channels with no notes and no audio clips that are not layered under one with notes |
 | Purge unused audio clips | Removes the audio channels no clip uses |
 | Macros ▸ Prepare for performance mode | Sets every clip to loop, moves clip starts to the nearest bar line and opens performance mode: see [Performance mode](performance.md) |
 | Macros ▸ Prepare for MIDI export | Gets the project ready for a MIDI file and reports what it changed |
@@ -97,4 +134,6 @@ they answered under a prompt that runs a command as you type it: see
 - The riff machine and the chord tool write to one channel and replace its notes in the pattern.
 - The pickers do not search your sound folders; the browser does.
 - The effects in the plugin picker were not tried for this manual, only the instruments.
-- Your own macros are scripts (Tools ▸ Scripts); they cannot be given keyboard shortcuts yet.
+- Your own macros are scripts (Tools ▸ Scripts); give one a key in Options ▸ Keyboard shortcuts.
+- The control creator lays its controls out in rows in the order you add them; they cannot be
+  dragged to other places, resized or restyled, and a control drives one parameter.

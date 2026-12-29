@@ -1,8 +1,8 @@
 //! LoopCraft in the browser.
 //!
-//! Runs the same [`loopcraft_ui_egui::LoopcraftApp`] as the desktop app through eframe's web
+//! Runs the same `loopcraft_ui_egui::LoopcraftApp` as the desktop app through eframe's web
 //! runner (wgpu: WebGPU where available, WebGL2 otherwise), with sound through Web Audio
-//! ([`audio`]). Build with `trunk build --release` from this directory; see `docs/web.md`.
+//! (`audio`). Build with `trunk build --release` from this directory; see `docs/web.md`.
 //!
 //! Differences from the desktop app, for now: no file dialogs (so no open, save, import or
 //! export), and no control channel (browsers can't listen on sockets).
@@ -17,7 +17,7 @@ mod audio;
 #[cfg(target_arch = "wasm32")]
 mod web {
     use loopcraft_engine::Session;
-    use loopcraft_ui_egui::LoopcraftApp;
+    use loopcraft_ui_egui::{LoopcraftApp, SystemReader};
     use wasm_bindgen::JsCast;
 
     const CANVAS_ID: &str = "loopcraft_canvas";
@@ -41,7 +41,21 @@ mod web {
             log::warn!("no audio: {e:?}");
         }
         eframe::WebRunner::new()
-            .start(canvas, eframe::WebOptions::default(), Box::new(move |cc| Ok(Box::new(LoopcraftApp::new(session).with_context(&cc.egui_ctx)))))
+            .start(
+                canvas.clone(),
+                eframe::WebOptions::default(),
+                Box::new(move |cc| {
+                    // The browser's contrast and motion preferences, which the settings left unset follow.
+                    let ctx = cc.egui_ctx.clone();
+                    let system = SystemReader::start(move || ctx.request_repaint());
+                    let app = LoopcraftApp::new(session).install(cc, system)?;
+                    // Attach only after installation registers the runtime on this context.
+                    if !loopcraft_ui_egui::attach_accessibility_canvas(&cc.egui_ctx, &canvas) {
+                        log::warn!("Could not expose the desk controls to browser assistive technology");
+                    }
+                    Ok(Box::new(app))
+                }),
+            )
             .await
             .map_err(|e| format!("{e:?}"))
     }

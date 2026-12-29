@@ -101,6 +101,11 @@ impl Ensemble {
         }
     }
 
+    /// Takes the vibrato's depth from the instrument as it is now, so the modulation moves a held note.
+    pub fn follow(&mut self, p: &Plugin) {
+        self.bend = 2f32.powf(p.get(sg::VIBRATO) / 1200.0) - 1.0;
+    }
+
     /// The sample `back` samples before the one just written, read between two.
     fn tap(&self, back: f32) -> f32 {
         let back = back.clamp(1.0, (LINE - 2) as f32);
@@ -199,7 +204,7 @@ impl Tone {
             1 => {
                 let (white, b) = (self.noise.next(), &mut self.pink);
                 b[0] = 0.998_86 * b[0] + white * 0.055_517_9;
-                b[1] = 0.993_32 * b[1] + white * 0.075_075_9;
+                b[1] = 0.993_320 * b[1] + white * 0.075_075_9;
                 b[2] = 0.969_00 * b[2] + white * 0.153_852;
                 b[3] = 0.866_50 * b[3] + white * 0.310_485_6;
                 b[4] = 0.550_00 * b[4] + white * 0.532_952_2;

@@ -125,7 +125,7 @@ git clone https://github.com/storytold/loopcraft
 cd loopcraft
 
 cargo run --release -p loopcraft -- --demo                          # desktop app, with the demo song
-cargo run --release -p loopcraft -- --demo --control 9878           # + JSON control channel
+cargo run --release -p loopcraft -- --demo --control 9878           # + JSON control channel (prints its token)
 cargo run --release -p loopcraft-cli -- render --demo -o first-light.wav   # render without a window
 cargo run --release -p loopcraft-cli -- mcp                         # MCP server (stdio)
 cd apps/loopcraft-web && trunk build --release                      # web build (docs/web.md)
@@ -158,10 +158,12 @@ works it four ways that share one command set:
 - **Command line.** `loopcraft-cli run -c 'channel.step {"channel": 0, "step": 4}' --save beat` runs
   commands on a project file; `render`, `info` and `convert` do what they say.
 - **Scripts.** A `.loopscript` file is those commands a line, with variables, repeats and `stop if`; it
-  runs whole or not at all, as one undo step. **Tools ▸ Scripts ▸ Record macro** writes one from what
+  runs whole or not at all, usually as one undo step. **Tools ▸ Scripts ▸ Record macro** writes one from what
   you do ([manual](docs/manual/scripts.md)).
 - **Control channel.** `loopcraft --control 9878` accepts JSON requests on localhost, including
-  synthetic mouse and keyboard input.
+  synthetic mouse and keyboard input. Every connection signs in with the control token: the app
+  prints the one it generated, `--control-token-file <file>` (or `--control-token`) fixes one, and
+  `loopcraft-cli control 9878 <method> --control-token-file <file>` signs in with it.
 
 A test in the repository has an MCP client write a four-bar beat with a bassline, arrange it, check its
 own work and export it, using nothing but MCP. The details are in [`docs/agents.md`](docs/agents.md).
@@ -195,11 +197,13 @@ window is covered step by step in the [user manual](docs/manual/README.md).
 
 - **Playlist.** Place pattern, audio and automation clips; move, resize, copy, slice and mute them;
   insert or delete time; loop a region. Markers, time signature and tempo changes along the song, an
-  overview bar to scroll and zoom, and track heights you set with Alt+wheel.
+  overview bar to scroll and zoom, middle-button drag to pan (with Ctrl it sets the track's height,
+  with Alt it zooms in time), track heights you set with Alt+wheel, and track groups that fold away
+  and mute together.
 - **Audio clips.** Gain, fades (straight, equal power or S-curve), reverse, pitch, time-stretch, crossfades, slip editing,
   chopping at transients and stripping silence.
 - **Automation.** An automation clip for any fader, knob, send, effect switch, note setting or the
-  tempo. Draw curves with six shapes, add an LFO on top, or record your moves while the song plays.
+  tempo, and for the parameters an installed CLAP or VST3 plugin lets a host automate. Draw curves with six shapes, add an LFO on top, or record your moves while the song plays.
 - **Performance mode.** Turn the playlist into pads: launch clips on the beat or bar, fire whole
   scenes, play from a MIDI controller, and record the jam back into the arrangement.
 
@@ -214,9 +218,11 @@ window is covered step by step in the [user manual](docs/manual/README.md).
   meter and tuner.
 - **Your own plugins.** CLAP and VST3 instruments and effects installed on your computer are listed in the plugin
   picker, play in channels and mixer slots, keep their settings in the project and open their own editors.
+  They are told the song's tempo, time signature, position and whether it plays, so synced delays, LFOs,
+  duckers and arpeggiators keep time with it.
   Options ▸ Manage plugins adds folders of your own, hides or stars plugins and looks again; each plugin file
   is opened by a process of its own, so one that crashes is only left out.
-- **Mixer.** A master and as many insert tracks as you need, ten effect slots each, sends, sidechains
+- **Mixer.** A master and as many insert tracks as you need, up to 25 effect slots each, sends, sidechains
   and delay compensation. Meters with peak hold, master volume and pitch, and track states saved to files.
 - **Audio editor.** Cut, copy, paste, fade, normalise (peak or LUFS), time-stretch, pitch-shift, repair
   clicks, draw a gain envelope, and run any effect over a selection, as a waveform or a spectrogram.
@@ -236,10 +242,10 @@ window is covered step by step in the [user manual](docs/manual/README.md).
 - **Look and layout.** Three themes (Charcoal, Dark and Light), interface scale, trimmable toolbars, and
   a tiled desk whose windows float from their title bars, or a layout where windows float over the workspace.
 - **Keyboard and screen readers.** Tab, the arrows and Ctrl+F6 reach every control; every control tells
-  a screen reader its role, name and value. High contrast and reduce motion are in the settings
-  ([`docs/accessibility.md`](docs/accessibility.md)).
+  a screen reader its role, name and value. High contrast, reduce motion and interface scale follow the
+  system's own settings, or are set in the settings ([`docs/accessibility.md`](docs/accessibility.md)).
 
-**What's missing:** many more instruments and effects, plugin parameters as automation targets, signed
+**What's missing:** many more instruments and effects, MIDI controller links to installed plugins' parameters, signed
 installers and a hosted web app. If something on that list matters to you, [tell us](https://discord.gg/artcraft):
 it changes what we build next.
 
@@ -268,10 +274,12 @@ The installers aren't code-signed yet, so Windows asks before the first launch.
 
 ### macOS
 
+Choose `aarch64` for Apple silicon or `x86_64` for Intel wherever the filename uses `<arch>`. The `universal` download runs on either Mac.
+
 | Build | File | Notes |
 |---|---|---|
-| App, universal (Apple silicon + Intel) | `loopcraft-<ver>-macos-universal.dmg` | Not notarized yet: right-click ▸ Open the first time |
-| Command-line tool, universal | `loopcraft-cli-<ver>-macos-universal.zip` | |
+| App, Apple silicon or Intel | `loopcraft-<ver>-macos-<arch>.dmg` | Not notarized yet: right-click ▸ Open the first time |
+| Command-line tool, Apple silicon or Intel | `loopcraft-cli-<ver>-macos-<arch>.zip` | |
 
 ### Linux
 
@@ -285,9 +293,10 @@ The installers aren't code-signed yet, so Windows asks before the first launch.
 
 ### FreeBSD
 
-| Build | File |
-|---|---|
-| x86_64 | `loopcraft-<ver>-freebsd-x86_64.tar.gz` |
+| Format | x86_64 | aarch64 (ARM64) | Notes |
+|---|---|---|---|
+| Package | `loopcraft-<ver>-freebsd-x86_64.pkg` | `loopcraft-<ver>-freebsd-aarch64.pkg` | FreeBSD 15 |
+| Tarball | `loopcraft-<ver>-freebsd-x86_64.tar.gz` | `loopcraft-<ver>-freebsd-aarch64.tar.gz` | A `/usr/local`-style tree |
 
 ### Web (WebAssembly)
 
@@ -303,7 +312,7 @@ stand on its own.
 
 | | App | What it's for | Code | Learn more |
 |:-:|---|---|---|---|
-| <img src="assets/app-icon/hicolor/64x64/apps/ai.storyteller.loopcraft.png" alt="" width="32" height="32"> | **LoopCraft** | **Beats, patterns and songs · you are here** | [GitHub](https://github.com/storytold/loopcraft) | [Website](https://getartcraft.com/apps/loopcraft) |
+| <img src="assets/app-icon/hicolor/64x64/apps/ai.storyteller.loopcraft.png" alt="" width="32" height="32"> | **LoopCraft** | **Beats, patterns and songs · you are here** | [GitHub](https://github.com/storytold/loopcraft) |  |
 | <img src="https://raw.githubusercontent.com/storytold/photocraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.photocraft.png" alt="" width="32" height="32"> | **PhotoCraft** | Image editing: layers, masks, type and real PSD files | [GitHub](https://github.com/storytold/photocraft) | [Website](https://getartcraft.com/apps/photocraft) |
 | <img src="https://raw.githubusercontent.com/storytold/vectorcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.vectorcraft.png" alt="" width="32" height="32"> | **VectorCraft** | Vector illustration | [GitHub](https://github.com/storytold/vectorcraft) | [Website](https://getartcraft.com/apps/vectorcraft) |
 | <img src="https://raw.githubusercontent.com/storytold/filmcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.filmcraft.png" alt="" width="32" height="32"> | **FilmCraft** | Video editing, color and sound | [GitHub](https://github.com/storytold/filmcraft) | [Website](https://getartcraft.com/apps/filmcraft) |
@@ -317,6 +326,14 @@ stand on its own.
 | <img src="https://raw.githubusercontent.com/storytold/soundcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.soundcraft.png" alt="" width="32" height="32"> | **SoundCraft** | Recording, editing and mixing audio | [GitHub](https://github.com/storytold/soundcraft) | [Website](https://getartcraft.com/apps/soundcraft) |
 | <img src="https://raw.githubusercontent.com/storytold/wordcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.wordcraft.png" alt="" width="32" height="32"> | **WordCraft** | Writing and document design | [GitHub](https://github.com/storytold/wordcraft) | [Website](https://getartcraft.com/apps/wordcraft) |
 | <img src="https://raw.githubusercontent.com/storytold/figcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.figcraft.png" alt="" width="32" height="32"> | **FigCraft** | Interface design, components and prototypes | [GitHub](https://github.com/storytold/figcraft) | [Website](https://getartcraft.com/apps/figcraft) |
+| <img src="https://raw.githubusercontent.com/storytold/anicraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.anicraft.png" alt="" width="32" height="32"> | **AniCraft** | 2D vector animation | [GitHub: AniCraft](https://github.com/storytold/anicraft) | [Website](https://getartcraft.com/apps/anicraft) |
+|  | **ArtCraft** | AI-assisted image and video creation | [GitHub: ArtCraft](https://github.com/storytold/artcraft) | [Website](https://getartcraft.com/) |
+| <img src="https://raw.githubusercontent.com/storytold/craft-launcher/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.artcraft-launcher.png" alt="" width="32" height="32"> | **ArtCraft Launcher** | Discover and install Craft apps | [GitHub: ArtCraft Launcher](https://github.com/storytold/craft-launcher) | [Releases](https://github.com/storytold/craft-launcher/releases) |
+| <img src="https://raw.githubusercontent.com/storytold/craft-anything/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.craft-anything.png" alt="" width="32" height="32"> | **Craft Anything** | Inspect and build software | [GitHub: Craft Anything](https://github.com/storytold/craft-anything) | [Website](https://getartcraft.com/apps/craft-anything) |
+| <img src="https://raw.githubusercontent.com/storytold/fontcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.fontcraft.png" alt="" width="32" height="32"> | **FontCraft** | Browse, compare and manage fonts | [GitHub: FontCraft](https://github.com/storytold/fontcraft) |  |
+| <img src="https://raw.githubusercontent.com/storytold/materialcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.materialcraft.png" alt="" width="32" height="32"> | **MaterialCraft** | Procedural materials | [GitHub: MaterialCraft](https://github.com/storytold/materialcraft) | [Website](https://getartcraft.com/apps/materialcraft) |
+| <img src="https://raw.githubusercontent.com/storytold/stencilcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.stencilcraft.png" alt="" width="32" height="32"> | **StencilCraft** | Stencil design and cutting preparation | [GitHub: StencilCraft](https://github.com/storytold/stencilcraft) |  |
+| <img src="https://raw.githubusercontent.com/storytold/texturecraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.texturecraft.png" alt="" width="32" height="32"> | **TextureCraft** | 3D texture painting | [GitHub: TextureCraft](https://github.com/storytold/texturecraft) | [Website](https://getartcraft.com/apps/texturecraft) |
 
 And [**ArtCraft**](https://getartcraft.com/) itself, our AI image and video studio for artists who want real control.
 

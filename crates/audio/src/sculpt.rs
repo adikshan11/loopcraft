@@ -10,7 +10,7 @@
 use std::f32::consts::TAU;
 
 use loopcraft_dsp::{Ladder, Svf, fract, pan_gains, svf_g};
-use loopcraft_project::{PPQ, Plugin, sampler as sm};
+use loopcraft_project::{PPQ, Plugin, PluginKind, sampler as sm};
 
 use crate::{cutoff_hz, key_ratio};
 
@@ -30,6 +30,22 @@ pub(crate) fn drawn(seed: u32) -> f32 {
     x = x.wrapping_mul(0x846C_A68B);
     x ^= x >> 16;
     (x >> 8) as f32 / (1u32 << 24) as f32
+}
+
+/// Whether the pitch envelope of the sampler `p` moves its notes.
+fn bends(p: &Plugin) -> bool {
+    p.get(sm::PITCH_ENV) != 0.0 && p.get(sm::PITCH_DECAY) > 0.0
+}
+
+/// Whether its LFO moves their pitch.
+fn sways(p: &Plugin) -> bool {
+    p.get(sm::LFO_PITCH) > 0.0
+}
+
+/// Whether `p` is a sampler whose pitch moves as a note plays: how far through the sample the note
+/// is then depends on when it started.
+pub fn pitch_moves(p: &Plugin) -> bool {
+    p.kind == PluginKind::Sampler && (bends(p) || sways(p))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -80,6 +96,13 @@ impl Stages {
         }
     }
 
+    /// Makes the release `by` times as long; a `by` that is not a positive number leaves it.
+    pub fn stretch_release(&mut self, by: f32) {
+        if by.is_finite() && by > 0.0 {
+            self.release = if self.linear { self.release * by } else { self.release.powf(by.recip()) };
+        }
+    }
+
     pub fn release(&mut self) {
         if !matches!(self.stage, Stage::Release | Stage::Done) {
             self.stage = Stage::Release;
@@ -89,6 +112,16 @@ impl Stages {
 
     pub fn done(&self) -> bool {
         self.stage == Stage::Done
+    }
+
+    /// Moves `frames` on while held, stopping once the level has settled on the sustain.
+    pub fn skip(&mut self, frames: usize) {
+        for _ in 0..frames {
+            if !matches!(self.stage, Stage::Attack | Stage::Hold | Stage::Decay) || (self.stage == Stage::Decay && self.level == self.sustain) {
+                break;
+            }
+            self.next();
+        }
     }
 
     pub fn next(&mut self) -> f32 {
@@ -263,7 +296,7 @@ impl Sculpt {
             coefs: [0.0; 3],
         });
         let swept = filter.is_some() && g(sm::LFO_CUTOFF) > 0.0;
-        let lfo = (swept || g(sm::LFO_PITCH) > 0.0 || g(sm::LFO_VOLUME) > 0.0 || g(sm::LFO_PAN) > 0.0).then(|| Lfo {
+        let lfo = (swept || sways(p) || g(sm::LFO_VOLUME) > 0.0 || g(sm::LFO_PAN) > 0.0).then(|| Lfo {
             shape: g(sm::LFO_SHAPE) as u8,
             phase: 0.0,
             inc: g(sm::LFO_RATE) / sr,
@@ -279,12 +312,11 @@ impl Sculpt {
             volume: g(sm::LFO_VOLUME),
             pan: g(sm::LFO_PAN),
         });
-        let bend = g(sm::PITCH_ENV);
-        (amp.is_some() || filter.is_some() || lfo.is_some() || bend != 0.0).then(|| Sculpt {
+        (amp.is_some() || filter.is_some() || lfo.is_some() || bends(p)).then(|| Sculpt {
             amp,
             filter,
             lfo,
-            bend,
+            bend: g(sm::PITCH_ENV),
             bend_frames: g(sm::PITCH_DECAY) * sr,
             one_shot,
             sr,
@@ -304,10 +336,11 @@ impl Sculpt {
     }
 
     /// The channel's parameters as they are now, for what a held note follows: the filter's
-    /// cutoff, resonance and sweeps, and the LFO's depths.
-    pub fn follow(&mut self, p: &Plugin) {
+    /// cutoff and resonance (each shifted by the note's own `shift`), sweeps, and the LFO's depths.
+    pub fn follow(&mut self, p: &Plugin, shift: (f32, f32)) {
         if let Some(f) = &mut self.filter {
-            (f.cutoff, f.resonance, f.amount, f.lfo) = (p.get(sm::CUTOFF), p.get(sm::RESONANCE), p.get(sm::FILTER_ENV), p.get(sm::LFO_CUTOFF));
+            let (cutoff, resonance) = ((p.get(sm::CUTOFF) + shift.0).clamp(0.0, 1.0), (p.get(sm::RESONANCE) + shift.1).clamp(0.0, 1.0));
+            (f.cutoff, f.resonance, f.amount, f.lfo) = (cutoff, resonance, p.get(sm::FILTER_ENV), p.get(sm::LFO_CUTOFF));
         }
         if let Some(lfo) = &mut self.lfo {
             (lfo.pitch, lfo.volume, lfo.pan) = (p.get(sm::LFO_PITCH), p.get(sm::LFO_VOLUME), p.get(sm::LFO_PAN));
@@ -326,6 +359,13 @@ impl Sculpt {
     /// for a note that starts `wait` frames into it: a synced LFO takes its rate from the tempo,
     /// and one that runs with the song takes its place in the cycle from the song, once, as the
     /// note starts. So the same note of a song has the same sweep in every render.
+    /// Makes the release of the amplitude envelope `by` times as long ([`Stages::stretch_release`]).
+    pub fn stretch_release(&mut self, by: f32) {
+        if let Some(amp) = &mut self.amp {
+            amp.stretch_release(by);
+        }
+    }
+
     /// shortcut: the place is worked out with the tempo as it is when the note starts; walk the
     /// tempo curve if a free LFO in Hz is heard to differ between passes under tempo automation.
     pub fn clock(&mut self, pos: f64, tps: f64, tempo: f32, wait: usize) {
@@ -339,6 +379,13 @@ impl Sculpt {
             (lfo.cycle, lfo.phase) = (cycles as u32, cycles.fract() as f32);
         }
         lfo.placed = true;
+    }
+
+    /// Runs the amplitude envelope `frames` on ([`Stages::skip`]).
+    pub fn skip(&mut self, frames: usize) {
+        if let Some(amp) = &mut self.amp {
+            amp.skip(frames);
+        }
     }
 
     /// The note's end.

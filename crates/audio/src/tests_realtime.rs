@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use super::tests::biggest_step;
 use super::*;
-use loopcraft_project::{AutoPoint, AutomationClip, Channel, Clip, EffectSlot, Note, Plugin, PluginKind, STEP, convolution as cv, sampler};
+use loopcraft_project::{AutoPoint, AutomationClip, Channel, Clip, EffectSlot, Note, Plugin, PluginKind, STEP, Untrimmed, convolution as cv, sampler};
 
 /// Two bars with everything the realtime path has a special case for: a kick, a plucked chord
 /// through an arpeggio with echoes, a stretched audio clip, a delay and a convolution reverb, and
@@ -18,15 +18,15 @@ pub(super) fn busy() -> (Arc<Project>, Arc<SampleBank>) {
     for (id, value) in [("arp", 1.0), ("arp_range", 2.0), ("echoes", 2.0), ("echo_pan", 0.5)] {
         assert!(pluck.settings.set(id, value), "{id}");
     }
-    let pluck = p.add_channel(pluck);
+    let pluck = p.add_channel(pluck).unwrap();
     let chord = |start: u32| [57, 60, 64].map(|key| Note { key, start, len: 192, ..Note::default() });
     p.patterns[0].notes.insert(p.channels[pluck].id, chord(0).into_iter().chain(chord(384)).collect());
-    let osc = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), insert: 2, ..Channel::default() });
+    let osc = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), insert: 2, ..Channel::default() }).unwrap();
     p.patterns[0].notes.insert(p.channels[osc].id, (0..8).map(|b| Note { key: 45, start: b * 96, len: 48, ..Note::default() }).collect());
     let mut plugin = Plugin { sample: "tone".into(), ..Plugin::new(PluginKind::Sampler) };
     plugin.set(sampler::STRETCH, 1.0);
     plugin.set(sampler::TEMPO, 120.0);
-    let audio = p.add_channel(Channel { plugin, insert: 2, ..Channel::default() });
+    let audio = p.add_channel(Channel { plugin, insert: 2, ..Channel::default() }).unwrap();
     let mut reverb = Plugin::new(PluginKind::Convolution);
     reverb.set(cv::DECAY, 0.4);
     p.mixer[1].effects =
@@ -95,9 +95,16 @@ fn played(r: &mut Renderer, block: usize, frames: usize) -> AudioBuffer {
 /// trigger), and its convolution reverb takes its mix where the sound goes in, not where it comes
 /// out (`sent` in the reverb's arm of the effect chain). With those two left as they were, the
 /// values before still held: 0x5cd5_00f1_3bf1_b4b8 offline, 0xd790_5486_34b9_fea9,
-/// 0x89d7_d067_5f42_af7b and 0x2462_ef14_6298_1110 looping.
-pub(super) const OFFLINE: u64 = 0xbab3_8349_f743_db98;
-const LOOPING: [(usize, u64); 3] = [(64, 0xc2cb_b066_a0b4_9bad), (256, 0x9015_2b26_9fe0_1610), (1024, 0x59ae_1712_be93_c5e3)];
+/// 0x89d7_d067_5f42_af7b and 0x2462_ef14_6298_1110 looping. The looping ones were re-taken once
+/// more when a wrap inside a block began to end the block there (`Renderer::turn`), so that what
+/// plays after it reads its automation and tempo where the loop starts: the offline render, which
+/// does not loop, still held, and so did 0xc2cb_b066_a0b4_9bad, 0x9015_2b26_9fe0_1610 and
+/// 0x59ae_1712_be93_c5e3 looping with the block left whole. All were re-taken when the Delay's
+/// line grew from 8 s to 16 s for half speed (the song has a Delay): where it reads between two
+/// samples is rounded to a longer line. With the 8 s line, 0xbab3_8349_f743_db98 offline and
+/// 0xc062_0f48_4bd9_c4b6, 0x9dec_cc72_d073_a93f and 0x3127_d875_9e41_cdb2 looping still hold.
+pub(super) const OFFLINE: u64 = 0x863c_bad4_64b5_3e80;
+const LOOPING: [(usize, u64); 3] = [(64, 0xe59b_b090_9efc_3c50), (256, 0xe135_ea4d_5916_29ae), (1024, 0x055a_9599_3f6c_f1b6)];
 /// Sines, exponentials and powers come from the platform's maths library, so the last bit is
 /// only the same where the fingerprints were taken.
 pub(super) const PINNED: bool = cfg!(all(target_os = "windows", target_arch = "x86_64"));
@@ -147,6 +154,27 @@ fn automation_written_in_place_reads_as_a_copy_of_the_project_per_block_did() {
 }
 
 #[test]
+fn the_channel_of_an_earlier_tick_is_written_in_place() {
+    let (mut project, _) = busy();
+    let source = ClipSource::Audio { channel: project.channels[0].id };
+    let audio = loopcraft_project::AudioProps { reversed: true, ..Default::default() };
+    Arc::make_mut(&mut project).clips.push(Clip { track: 9, start: 0, len: PPQ, offset: 0, source, muted: false, group: 0, audio });
+    let mut then = realtime::Live::of(&project).unwrap().then.expect("a reversed clip under automation needs it");
+    let room = |then: &Project| then.channels.iter().map(|ch| ch.plugin.params.capacity()).sum::<usize>();
+    let before = room(&then);
+    for pos in [100.0, 600.0, 50.0] {
+        let mut copy = (*project).clone();
+        automation_before(&project, pos).for_each(|(target, value)| copy.apply_automation(target, value));
+        for at in 0..project.channels.len() {
+            realtime::channel_then(&mut then, &project, (&project.channels, &[], false), at, pos);
+            let set = |ch: &Channel| (ch.pitch, (0..ch.plugin.kind.params().len()).map(|i| ch.plugin.get(i)).collect::<Vec<_>>());
+            assert_eq!(set(&then.channels[at]), set(&copy.channels[at]), "channel {at} at {pos}");
+        }
+    }
+    assert_eq!(room(&then), before, "nothing was allocated to write it");
+}
+
+#[test]
 fn a_warm_renderer_allocates_nothing() {
     for block in [64, 256, 1024] {
         let mut r = looping();
@@ -175,6 +203,38 @@ fn a_warm_renderer_allocates_nothing() {
 }
 
 #[test]
+fn trimmed_reversed_clips_under_automation_allocate_nothing() {
+    let (mut project, bank) = busy();
+    let p = Arc::make_mut(&mut project);
+    let channel = p.channels.last().unwrap().id;
+    let points = vec![AutoPoint::at(0, 0.4), AutoPoint::at(384, 0.6)];
+    p.automation.push(AutomationClip { target: Target::ChannelPitch { channel }, points, ..AutomationClip::default() });
+    let index = p.automation.len() - 1;
+    let curve = p.clips.last().unwrap().clone();
+    p.clips.push(Clip { track: 20, source: ClipSource::Automation { index }, ..curve });
+    let trimmed = loopcraft_project::AudioProps { reversed: true, untrimmed: Some(Untrimmed { lead: 50.0, len: 200.0 }), ..Default::default() };
+    p.clips.extend((0..8).map(|i| Clip {
+        track: 21,
+        start: 60 + i * 80,
+        len: 60,
+        offset: 0,
+        source: ClipSource::Audio { channel },
+        muted: false,
+        group: 0,
+        audio: trimmed,
+    }));
+    for block in [64, 333, 1024] {
+        let mut r = Renderer::new(project.clone(), bank.clone(), SR as f32);
+        r.mode = PlayMode::Song;
+        r.play();
+        played(&mut r, block, 8 * SR as usize);
+        let warm = r.load.allocations;
+        played(&mut r, block, 8 * SR as usize);
+        assert_eq!(r.load.allocations, warm, "{block} frames a block");
+    }
+}
+
+#[test]
 fn a_staged_project_swaps_in_without_the_render_making_anything() {
     let (project, bank) = busy();
     let start = || {
@@ -189,7 +249,7 @@ fn a_staged_project_swaps_in_without_the_render_making_anything() {
     let mut edited = (*project).clone();
     edited.mixer[5].effects.push(EffectSlot { plugin: Plugin::new(PluginKind::Delay), ..EffectSlot::default() });
     edited.mixer.push(Default::default());
-    edited.add_channel(Channel { insert: 5, ..Channel::default() });
+    edited.add_channel(Channel { insert: 5, ..Channel::default() }).unwrap();
     edited.clips.extend((0..40).map(|track| Clip {
         track,
         start: 0,
@@ -223,7 +283,7 @@ fn droning() -> Mutex<Renderer> {
     // FM with no modulation: a sine.
     let mut plugin = Plugin::new(PluginKind::Fm);
     plugin.set(1, 0.0);
-    let ch = p.add_channel(Channel { plugin, volume: 1.0, ..Channel::default() });
+    let ch = p.add_channel(Channel { plugin, volume: 1.0, ..Channel::default() }).unwrap();
     let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 48000.0);
     r.note_on(ch, 33, 1.0);
     Mutex::new(r)
