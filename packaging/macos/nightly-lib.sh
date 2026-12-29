@@ -19,14 +19,6 @@ mac_nightly_cpu() {
 }
 
 # The exact prepared version from the feed asset name, or failure.
-mac_nightly_cpu() {
-  case "$1" in
-    aarch64) echo arm64 ;;
-    x86_64) echo x86_64 ;;
-    *) return 1 ;;
-  esac
-}
-
 mac_nightly_version_from_asset() {
   local name="$1" version
   [[ "$name" =~ ^loopcraft-(.+)-macos-(aarch64|x86_64)-nightly\.zip$ ]] || return 1
