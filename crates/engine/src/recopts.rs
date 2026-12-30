@@ -443,12 +443,9 @@ impl Live {
 fn arm(s: &mut Session, p: &Value) -> Result<Value> {
     let was = s.live.armed;
     let next = flag(p, "on")?.unwrap_or(!was);
-    // A pin from an earlier confined arm is dropped once nothing plays and this arm is off or a desktop one.
+    // A pin from an earlier confined request is dropped once nothing plays and this arm is off or a desktop one.
     if !s.with_renderer(|r| r.playing) && (!next || s.write_roots.is_none()) {
-        s.record_roots = None;
-    }
-    if next {
-        s.pin_record_roots()?;
+        s.record_roots.clear();
     }
     let play = flag(p, "play")?.unwrap_or(true) && s.record.play_on_record;
     s.live.armed = next;
@@ -786,13 +783,10 @@ fn cancel(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// Arms the audio input and Record and plays, in song mode: audio is recorded into the playlist.
 fn one_click(s: &mut Session, p: &Value) -> Result<Value> {
-    s.record_audio = true;
     if s.write_roots.is_none() && !s.with_renderer(|r| r.playing) {
-        s.record_roots = None;
+        s.record_roots.clear();
     }
-    // Checked before Record is armed, so a refused folder leaves nothing armed.
-    s.pin_record_roots()?;
-    s.live.armed = true;
+    (s.record_audio, s.live.armed) = (true, true);
     if !s.song_mode {
         core(s, "transport.mode", &json!({"mode": "song"}))?;
     }

@@ -518,6 +518,8 @@ mod tests {
         assert!(save_path.is_absolute() && save_path.ends_with("song.loopproj"), "{save_path:?}");
         assert_eq!(calls[1].1["read_roots"], json!([read.to_str().unwrap()]));
         assert_eq!(calls[1].1["write_roots"], json!([write.to_str().unwrap()]));
+        // Released before the next call: the backend locks the same mutex.
+        drop(calls);
         #[cfg(unix)]
         {
             let target = read.join("payload");

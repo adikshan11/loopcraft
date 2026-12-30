@@ -807,23 +807,35 @@ impl Session {
         Ok(dir)
     }
 
-    /// Checks `path` for writing against every write-root set in force: the roots a confined
-    /// command pinned for recording, and the roots of the request running now. Both must allow it.
+    /// Checks `path` for writing against every write-root set in force: the folders pinned by
+    /// confined requests that started a take, and the roots of the request running now. All must allow it.
     fn check_record_write(&self, path: &Path) -> Result<()> {
-        for roots in [self.record_roots.as_ref(), self.write_roots.as_ref()].into_iter().flatten() {
+        if !self.record_roots.is_empty() {
+            let pinned = Roots::new(&[], &self.record_roots).map_err(|e| Error::BadParam(e.to_string()))?;
+            pinned.check(path, Access::Write).map_err(|e| Error::BadParam(e.to_string()))?;
+        }
+        if let Some(roots) = &self.write_roots {
             roots.check(path, Access::Write).map_err(|e| Error::BadParam(e.to_string()))?;
         }
         Ok(())
     }
 
-    /// Pins the write roots of a confined command that arms or starts recording, and checks the
-    /// recordings folder against them now. Desktop sessions (no write roots) pin nothing.
-    pub(crate) fn pin_record_roots(&mut self) -> Result<()> {
-        if let Some(roots) = self.write_roots.clone() {
-            self.record_roots = Some(roots);
-            if self.record_audio {
-                self.recordings_dir()?;
+    /// Pins the write folders of a confined request that started a take, and checks the recordings
+    /// folder against them now. A refused folder leaves the earlier pins as they were. A request
+    /// without write folders cannot start a take, so it is refused.
+    pub(crate) fn pin_record_roots(&mut self, folders: &[PathBuf]) -> Result<()> {
+        if folders.is_empty() {
+            return Err(Error::BadParam("Record needs write_roots: takes are kept in the recordings folder beside the project".into()));
+        }
+        let previous = self.record_roots.clone();
+        for folder in folders {
+            if !self.record_roots.contains(folder) {
+                self.record_roots.push(folder.clone());
             }
+        }
+        if let Err(e) = self.recordings_dir() {
+            self.record_roots = previous;
+            return Err(e);
         }
         Ok(())
     }
@@ -844,7 +856,7 @@ impl Session {
     /// not checked against a confined command's roots.
     fn release_record_roots(&mut self) {
         if !self.live.armed {
-            self.record_roots = None;
+            self.record_roots.clear();
         }
     }
 
@@ -1088,7 +1100,10 @@ impl Session {
         // then the next free name is taken, and only a file made here is ever removed.
         let mut made = Err(Error::Io(format!("{}: no free file name", dir.display())));
         for file in (1..=MAX_TAKES).map(|n| dir.join(name(n))) {
-            self.check_record_write(&file)?;
+            // A name that links outside the write roots is skipped like an occupied one: the next name is tried.
+            if self.check_record_write(&file).is_err() {
+                continue;
+            }
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {
                 Ok(out) => {
                     made = Ok((file, out));
@@ -1138,23 +1153,44 @@ mod tests {
     use super::*;
     use craft_mcp::roots::Roots;
 
-    /// A take armed under confined write roots is checked against them after the roots are restored
-    /// and the project moves: the recordings folder outside the pinned roots is refused, the one inside is not.
+    /// A confined request that started a take pins its write folder: a recordings folder outside it
+    /// is refused after the project moves, and a refused pin is not kept while the earlier one is.
     #[test]
-    fn a_take_checks_the_roots_its_confined_command_armed_under() {
-        let dir = std::env::temp_dir().join(format!("loopcraft-pinned-takes-{}", std::process::id()));
+    fn a_take_checks_the_folders_its_confined_request_pinned() {
+        let (mut s, dir) = session("pinned-takes");
         let (inside, outside) = (dir.join("inside"), dir.join("outside"));
         std::fs::create_dir_all(&inside).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
-        let mut s = Session { record_audio: true, write_roots: Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap()), ..Session::default() };
-        s.pin_record_roots().unwrap();
-        // The request ends: its roots are restored, and the project is now saved outside them.
-        s.write_roots = None;
-        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
-        assert!(s.recordings_dir().is_err(), "a recordings folder outside the pinned roots must be refused");
+        s.record_audio = true;
         s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
-        assert!(s.recordings_dir().is_ok(), "a recordings folder inside the pinned roots is allowed");
+        s.pin_record_roots(std::slice::from_ref(&inside)).unwrap();
+        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
+        assert!(s.recordings_dir().is_err(), "a recordings folder outside the pinned folder must be refused");
+        assert!(s.pin_record_roots(std::slice::from_ref(&outside)).is_err(), "a refused pin must fail");
+        assert_eq!(s.record_roots, vec![inside.clone()], "the earlier pin stays as it was");
+        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
+        assert!(s.recordings_dir().is_ok(), "a recordings folder inside the pinned folder is allowed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A take name that links outside the write roots is skipped like an occupied one: the take is
+    /// kept under the next name and the link's target is not written.
+    #[cfg(unix)]
+    #[test]
+    fn a_take_name_that_links_outside_the_write_roots_is_skipped() {
+        let (mut s, dir) = session("linked-take-name");
+        let elsewhere = std::env::temp_dir().join(format!("loopcraft-linked-take-target-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&elsewhere);
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let recordings = dir.join("recordings");
+        std::fs::create_dir_all(&recordings).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("target.wav"), recordings.join("Take 1.wav")).unwrap();
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&dir)).unwrap());
+        let kept = s.keep_wav(&sine(4800), |n| format!("Take {n}.wav")).unwrap();
+        assert!(kept.ends_with("Take 2.wav"), "{kept}");
+        assert!(!elsewhere.join("target.wav").exists(), "nothing is written through the link");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&elsewhere);
     }
 
     /// A session whose project is "saved" in its own temporary folder.

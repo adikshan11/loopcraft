@@ -437,10 +437,10 @@ pub struct Session {
     /// The folders an agent may write to, for project-relative writes, package unpacking, exports
     /// and batch output: they are checked where the target is created or written.
     pub(crate) write_roots: Option<Roots>,
-    /// The write roots of the confined command that armed or started audio recording. The take is
-    /// checked against them when it starts and when it is kept, because the bridge restores the
-    /// previous roots before a frame starts the capture. Cleared once the take is kept and Record is off.
-    pub(crate) record_roots: Option<Roots>,
+    /// The write folders of the confined requests that started audio recording. A take is checked
+    /// against them when it starts and when it is kept, because the bridge restores the previous
+    /// roots before a frame starts the capture. Cleared once the take is kept and Record is off.
+    pub(crate) record_roots: Vec<std::path::PathBuf>,
     pub project: Arc<Project>,
     /// Earlier states, oldest first, each with the label of the command that left it and whether
     /// that step put playlist tracks elsewhere: an undo or redo of such a step disarms the armed
@@ -563,7 +563,7 @@ impl Session {
             command_guard: None,
             read_roots: None,
             write_roots: None,
-            record_roots: None,
+            record_roots: Vec::new(),
             renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
             project,
             pattern_ids: Arc::default(),
@@ -1205,9 +1205,9 @@ impl Session {
             return Err("'read_roots' is required".into());
         }
         let read_roots = Roots::new(&folders, &[]).map_err(|e| e.to_string())?;
-        let next_write = match p.get("write_roots") {
+        let (write_folders, next_write): (Vec<std::path::PathBuf>, Option<Roots>) = match p.get("write_roots") {
             None | Some(Value::Null) if require_write => return Err("'write_roots' is required".into()),
-            None | Some(Value::Null) => None,
+            None | Some(Value::Null) => (Vec::new(), None),
             Some(value) => {
                 let list = value.as_array().ok_or("'write_roots' must be an array of paths")?;
                 let mut paths = Vec::with_capacity(list.len());
@@ -1218,17 +1218,38 @@ impl Session {
                 if paths.is_empty() {
                     return Err("'write_roots' must not be empty".into());
                 }
-                Some(Roots::new(&[], &paths).map_err(|e| e.to_string())?)
+                let roots = Roots::new(&[], &paths).map_err(|e| e.to_string())?;
+                (paths, Some(roots))
             }
         };
         let own_read = self.read_roots.replace(read_roots);
-        let own_write = if let Some(write_roots) = next_write { Some(self.write_roots.replace(write_roots)) } else { None };
-        let reply = self.execute_request(p);
+        let own_write = next_write.map(|write_roots| self.write_roots.replace(write_roots));
+        let before = (self.record_audio, self.live.armed, self.with_renderer(|r| r.playing));
+        let reply = self.execute_request(p).and_then(|value| self.confine_started_recording(&write_folders, before).map(|()| value));
         self.read_roots = own_read;
         if let Some(prev) = own_write {
             self.write_roots = prev;
         }
         reply
+    }
+
+    /// After a confined request: when it started a take (it armed Record, switched audio recording on
+    /// while armed, or began playback while Record was armed), the take is pinned to the request's
+    /// write folders, and the request's Record arm is undone if the recordings folder is refused.
+    /// `before` is audio recording, Record and playback as they were when the request began.
+    fn confine_started_recording(&mut self, folders: &[std::path::PathBuf], before: (bool, bool, bool)) -> std::result::Result<(), String> {
+        let (audio_before, armed_before, playing_before) = before;
+        let recording = self.record_audio && self.live.armed;
+        let playing = self.with_renderer(|r| r.playing);
+        let started = recording && (!(audio_before && armed_before) || (!playing_before && playing));
+        if !started {
+            return Ok(());
+        }
+        self.pin_record_roots(folders).map_err(|e| {
+            self.live.armed = false;
+            self.record_audio = audio_before;
+            e.to_string()
+        })
     }
 
     /// Why a requested half speed is temporarily inactive, if it is.
