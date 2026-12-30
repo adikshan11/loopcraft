@@ -42,7 +42,7 @@
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
-use craft_mcp::roots::Access;
+use craft_mcp::roots::{Access, Roots};
 use loopcraft_audio::song_secs;
 use loopcraft_audiofile::{WavFormat, encode_wav, mark_wav, try_encode_wav};
 use loopcraft_dsp::AudioBuffer;
@@ -1151,7 +1151,6 @@ mod tests {
     use loopcraft_project::{ClipSource, PluginKind};
 
     use super::*;
-    use craft_mcp::roots::Roots;
 
     /// A confined request that started a take pins its write folder: a recordings folder outside it
     /// is refused after the project moves, and a refused pin is not kept while the earlier one is.
