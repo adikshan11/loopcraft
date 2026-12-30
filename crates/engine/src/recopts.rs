@@ -442,8 +442,12 @@ impl Live {
 /// playback, unless `play` is false (a record marker arms Record and must not restart a stopped song).
 fn arm(s: &mut Session, p: &Value) -> Result<Value> {
     let was = s.live.armed;
+    let next = flag(p, "on")?.unwrap_or(!was);
+    if next && s.record_audio && s.write_roots.is_some() {
+        s.recordings_dir()?;
+    }
     let play = flag(p, "play")?.unwrap_or(true) && s.record.play_on_record;
-    s.live.armed = flag(p, "on")?.unwrap_or(!was);
+    s.live.armed = next;
     if s.live.armed && !was && play && !s.with_renderer(|r| r.playing) {
         // The renderer hears that Record is armed before it starts, so a count-in or a wait happens.
         s.sync();
@@ -778,6 +782,9 @@ fn cancel(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// Arms the audio input and Record and plays, in song mode: audio is recorded into the playlist.
 fn one_click(s: &mut Session, p: &Value) -> Result<Value> {
+    if s.write_roots.is_some() {
+        s.recordings_dir()?;
+    }
     (s.record_audio, s.live.armed) = (true, true);
     if !s.song_mode {
         core(s, "transport.mode", &json!({"mode": "song"}))?;

@@ -53,7 +53,11 @@ use crate::{Error, Result, Session};
 
 pub const COMMANDS: &[Command] = &[
     cmd("options.recordAudio", "Record audio input", "Options/Record audio input", "", "on? (toggles when omitted)", |s, p| {
-        s.record_audio = flag(p, "on")?.unwrap_or(!s.record_audio);
+        let on = flag(p, "on")?.unwrap_or(!s.record_audio);
+        if on && s.write_roots.is_some() {
+            s.recordings_dir()?;
+        }
+        s.record_audio = on;
         Ok(json!({"on": s.record_audio}))
     }),
     cmd(
@@ -791,7 +795,7 @@ fn record_import(s: &mut Session, p: &Value) -> Result<Value> {
 impl Session {
     /// Where takes are written: `recordings` beside the project file, or in the user data folder
     /// while the project has never been saved.
-    fn recordings_dir(&self) -> Result<PathBuf> {
+    pub(crate) fn recordings_dir(&self) -> Result<PathBuf> {
         let base = match &self.path {
             Some(path) => Path::new(path).parent().map(Path::to_path_buf),
             None => crate::autosave::data_dir(),

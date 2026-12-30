@@ -58,13 +58,18 @@ fn check_path_str(roots: &Roots, raw: &str, access: Access) -> Result<String, St
     resolved.to_str().map(str::to_string).ok_or_else(|| format!("{} is not valid Unicode", resolved.display()))
 }
 
-/// Checks a write path, and when it has no extension, also checks it with `added_ext` appended.
+/// Checks a write path, and when either the raw path or the resolved path has no extension, also
+/// checks that form with `added_ext` appended.
 fn check_write_with_ext(roots: &Roots, raw: &str, added_ext: Option<&str>) -> Result<String, String> {
     let resolved = check_path_str(roots, raw, Access::Write)?;
-    if let Some(ext) = added_ext
-        && Path::new(raw).extension().is_none()
-    {
-        return check_path_str(roots, &format!("{raw}.{ext}"), Access::Write);
+    let Some(ext) = added_ext else {
+        return Ok(resolved);
+    };
+    // Headless mode writes to the raw path with the extension appended, so check that path too.
+    let resolved = if Path::new(raw).extension().is_none() { check_path_str(roots, &format!("{raw}.{ext}"), Access::Write)? } else { resolved };
+    // The bridge forwards the resolved path; if a link dropped the extension, check that form too.
+    if Path::new(&resolved).extension().is_none() {
+        return check_path_str(roots, &format!("{resolved}.{ext}"), Access::Write);
     }
     Ok(resolved)
 }
@@ -123,9 +128,12 @@ pub(crate) fn check_and_normalize(roots: &Roots, id: &str, params: &Value) -> Re
             | "file.revert"
             | "file.saveAsTemplate"
             | "file.recover"
+            | "file.discardRecovery"
             | "file.backups"
             | "file.restoreBackup"
             | "preset.save"
+            | "preset.delete"
+            | "preset.rename"
             | "script.save"
             | "script.list"
     ) || (id.starts_with("script.") && params.get("name").is_some_and(|v| !v.is_null()))
@@ -395,6 +403,16 @@ mod tests {
         assert!(check(&roots, "file.save", &json!({"path": write})).is_err());
         assert!(check(&roots, "channel.saveState", &json!({"path": write})).is_err());
         assert!(check(&roots, "mixer.saveState", &json!({"path": write})).is_err());
+        // A symlink whose name carries an extension but resolves to the write root must also fail.
+        #[cfg(unix)]
+        {
+            let alias = write.join("alias.loopproj");
+            std::os::unix::fs::symlink(&write, &alias).unwrap();
+            assert!(check(&roots, "file.save", &json!({"path": alias})).is_err());
+            assert!(check(&roots, "file.saveAs", &json!({"path": alias})).is_err());
+            assert!(check(&roots, "channel.saveState", &json!({"path": alias})).is_err());
+            assert!(check(&roots, "mixer.saveState", &json!({"path": alias})).is_err());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -413,6 +431,9 @@ mod tests {
         assert!(check(&roots, "plugin.folders", &json!({"add": read})).is_ok());
         assert!(check(&roots, "plugin.folders", &json!({"remove": other})).is_ok());
         assert!(check(&roots, "file.restoreBackup", &json!({"name": "x 2026-01-01 00-00-00.loopproj"})).is_err());
+        assert!(check(&roots, "file.discardRecovery", &json!({})).is_err());
+        assert!(check(&roots, "preset.delete", &json!({"kind": "triple-osc", "name": "Mine"})).is_err());
+        assert!(check(&roots, "preset.rename", &json!({"kind": "triple-osc", "from": "Mine", "name": "New"})).is_err());
         assert!(check(&roots, "script.check", &json!({"name": "macro"})).is_err());
         assert!(check(&roots, "script.stop", &json!({"name": "macro"})).is_err());
         // audio.batch requires non-empty folder and out.
@@ -533,9 +554,12 @@ mod tests {
                     | "file.revert"
                     | "file.saveAsTemplate"
                     | "file.recover"
+                    | "file.discardRecovery"
                     | "file.backups"
                     | "file.restoreBackup"
                     | "preset.save"
+                    | "preset.delete"
+                    | "preset.rename"
                     | "script.save"
                     | "script.list"
             ) {
@@ -661,6 +685,43 @@ mod tests {
         ws.execute("file.save", &json!({"path": write_proj})).unwrap();
         let rendered = ws.execute("pattern.render", &json!({})).unwrap();
         assert!(rendered["path"].as_str().is_some_and(|p| Path::new(p).is_file()), "{rendered}");
+
+        // 4c. Confined audio capture commands refuse to arm/start when recordings is outside write roots.
+        assert!(s.execute("tools.recordAudio", &json!({})).is_err());
+        assert!(s.execute("options.recordAudio", &json!({"on": true})).is_err());
+        let mut armed_app = Session::default();
+        armed_app.execute("file.open", &json!({"path": proj_path})).unwrap();
+        armed_app.execute("options.recordAudio", &json!({"on": true})).unwrap();
+        assert!(
+            armed_app
+                .control(
+                    "engine.executeConfined",
+                    &json!({"command": "transport.record", "params": {"on": true}, "read_roots": [read], "write_roots": [write]})
+                )
+                .unwrap()
+                .is_err()
+        );
+        armed_app.execute("transport.record", &json!({"on": true, "play": false})).unwrap();
+        assert!(
+            armed_app
+                .control("engine.executeConfined", &json!({"command": "transport.play", "params": {}, "read_roots": [read], "write_roots": [write]}))
+                .unwrap()
+                .is_err()
+        );
+
+        // 4d. Stored view.midiImport dialog path outside read roots is refused when path is omitted.
+        let mut midi_bytes = b"MThd\0\0\0\x06\0\x00\0\x01\x00\x60MTrk\0\0\0\x0c\0\x90\x3c\x64\x60\x80\x3c\x00\0\xff\x2f\0".to_vec();
+        let outside_mid = other.join("secret.mid");
+        std::fs::write(&outside_mid, &midi_bytes).unwrap();
+        midi_bytes.clear();
+        let mut midi_app = Session::default();
+        midi_app.execute("view.midiImport", &json!({"path": outside_mid})).unwrap();
+        assert!(
+            midi_app
+                .control("engine.executeConfined", &json!({"command": "view.midiImport", "params": {}, "read_roots": [read], "write_roots": [write]}))
+                .unwrap()
+                .is_err()
+        );
 
         // 5. browser.search returns only entries inside read roots, including when a library folder
         // contains a read root as a subfolder.

@@ -1380,6 +1380,7 @@ fn font(s: &mut Session, path: &str) -> Result<Option<Arc<SoundFont>>> {
     if path.is_empty() {
         return Ok(None);
     }
+    s.check_read(Path::new(path))?;
     if s.soundfont(path).is_none() {
         let failed = |e: &dyn std::fmt::Display| Error::Io(format!("{path}: {e}"));
         let parsed = loopcraft_audiofile::parse_sf2(&crate::read_file(path).map_err(|e| failed(&e))?).map_err(|e| failed(&e))?;
@@ -1864,6 +1865,11 @@ fn dialog(s: &mut Session, p: &Value) -> Result<Value> {
     // Opening a file again or changing its split starts with every part selected.
     if p.get("parts").is_none() && (requested_path.is_some() || kept.is_some_and(|kept| kept.split != o.split)) {
         o.parts = None;
+    }
+    // Check the resolved path too, because omitting `path` reuses the dialog's stored path.
+    s.check_read(Path::new(&path))?;
+    if !o.soundfont.is_empty() {
+        s.check_read(Path::new(&o.soundfont))?;
     }
     let smf = load(&path)?;
     let split = o.split.unwrap_or(if smf.format == 0 { Split::ByChannel } else { Split::ByTrack });

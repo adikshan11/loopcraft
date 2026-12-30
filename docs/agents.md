@@ -27,7 +27,7 @@ too old to accept `engine.executeConfined` (including one that only supports rea
 recordings, audio edits) require the open project's `recordings` folder to lie inside a write root;
 use `file.saveAs` inside a write root first. `browser.search` returns only entries inside the read
 roots. `file.restoreBackup`, `file.backups`, `file.recover`, `file.revert`, `file.saveNewVersion`,
-`file.saveAsTemplate`, `preset.save`, `script.save`, `script.list`, named `script.*` calls, and
+`file.saveAsTemplate`, `file.discardRecovery`, `preset.save`, `preset.delete`, `preset.rename`, `script.save`, `script.list`, named `script.*` calls, and
 `options.set` on `recent_projects` are refused under automation roots. Direct desktop UI actions
 (such as clicking a Browser entry in the running window to preview it) are not confined by the
 CLI bridge's roots.

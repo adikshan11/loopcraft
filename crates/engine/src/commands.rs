@@ -628,10 +628,15 @@ fn file_import_sample(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---- transport ----
 
+/// Starts, stops or toggles transport playback, refusing confined audio capture outside write roots.
 fn transport(s: &mut Session, play: Option<bool>) -> Result<Value> {
+    let will_play = play.unwrap_or_else(|| !s.with_renderer(|r| r.playing));
+    if will_play && s.live.armed && s.record_audio && s.write_roots.is_some() {
+        s.recordings_dir()?;
+    }
     let mode = s.play_mode();
     let playing = s.with_renderer(|r| {
-        if play.unwrap_or(!r.playing) {
+        if will_play {
             r.mode = mode;
             r.play();
         } else {
