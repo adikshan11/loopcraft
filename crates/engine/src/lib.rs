@@ -1023,8 +1023,16 @@ impl Session {
     }
 
     /// Runs a command by id. A failed command leaves the project untouched. Pass `"drag": "<key>"`
-    /// in `params` to merge a continuous gesture (a knob drag) into one undo step.
+    /// in `params` to merge a continuous gesture (a knob drag) into one undo step. A confined
+    /// session refuses a command that starts a take outside its write folders.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
+        let before = (self.record_audio, self.live.armed, self.with_renderer(|r| r.playing));
+        let result = self.execute_command(id, params);
+        self.confine_started_recording(before).and(result)
+    }
+
+    /// [`Session::execute`] without the recording check.
+    fn execute_command(&mut self, id: &str, params: &Value) -> Result<Value> {
         if let Some(check) = &self.command_guard {
             check(id, params)?;
         }
@@ -1205,9 +1213,9 @@ impl Session {
             return Err("'read_roots' is required".into());
         }
         let read_roots = Roots::new(&folders, &[]).map_err(|e| e.to_string())?;
-        let (write_folders, next_write): (Vec<std::path::PathBuf>, Option<Roots>) = match p.get("write_roots") {
+        let next_write = match p.get("write_roots") {
             None | Some(Value::Null) if require_write => return Err("'write_roots' is required".into()),
-            None | Some(Value::Null) => (Vec::new(), None),
+            None | Some(Value::Null) => None,
             Some(value) => {
                 let list = value.as_array().ok_or("'write_roots' must be an array of paths")?;
                 let mut paths = Vec::with_capacity(list.len());
@@ -1218,14 +1226,12 @@ impl Session {
                 if paths.is_empty() {
                     return Err("'write_roots' must not be empty".into());
                 }
-                let roots = Roots::new(&[], &paths).map_err(|e| e.to_string())?;
-                (paths, Some(roots))
+                Some(Roots::new(&[], &paths).map_err(|e| e.to_string())?)
             }
         };
         let own_read = self.read_roots.replace(read_roots);
-        let own_write = next_write.map(|write_roots| self.write_roots.replace(write_roots));
-        let before = (self.record_audio, self.live.armed, self.with_renderer(|r| r.playing));
-        let reply = self.execute_request(p).and_then(|value| self.confine_started_recording(&write_folders, before).map(|()| value));
+        let own_write = if let Some(write_roots) = next_write { Some(self.write_roots.replace(write_roots)) } else { None };
+        let reply = self.execute_request(p);
         self.read_roots = own_read;
         if let Some(prev) = own_write {
             self.write_roots = prev;
@@ -1233,22 +1239,24 @@ impl Session {
         reply
     }
 
-    /// After a confined request: when it started a take (it armed Record, switched audio recording on
-    /// while armed, or began playback while Record was armed), the take is pinned to the request's
-    /// write folders, and the request's Record arm is undone if the recordings folder is refused.
-    /// `before` is audio recording, Record and playback as they were when the request began.
-    fn confine_started_recording(&mut self, folders: &[std::path::PathBuf], before: (bool, bool, bool)) -> std::result::Result<(), String> {
+    /// After a command in a confined session (read or write roots set): when it started a take (it
+    /// armed Record, switched audio recording on while armed, or began playback while Record was
+    /// armed), the take is pinned to the session's write folders. A refused folder, or a session
+    /// without write folders, undoes the command's Record arm and restores audio recording.
+    /// `before` is audio recording, Record and playback as they were when the command began.
+    fn confine_started_recording(&mut self, before: (bool, bool, bool)) -> Result<()> {
         let (audio_before, armed_before, playing_before) = before;
         let recording = self.record_audio && self.live.armed;
         let playing = self.with_renderer(|r| r.playing);
         let started = recording && (!(audio_before && armed_before) || (!playing_before && playing));
-        if !started {
+        if !started || (self.read_roots.is_none() && self.write_roots.is_none()) {
             return Ok(());
         }
-        self.pin_record_roots(folders).map_err(|e| {
+        let folders: Vec<std::path::PathBuf> = self.write_roots.as_ref().map(|roots| roots.write().to_vec()).unwrap_or_default();
+        self.pin_record_roots(&folders).map_err(|e| {
             self.live.armed = false;
             self.record_audio = audio_before;
-            e.to_string()
+            e
         })
     }
 
