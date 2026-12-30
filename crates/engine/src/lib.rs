@@ -437,10 +437,11 @@ pub struct Session {
     /// The folders an agent may write to, for project-relative writes, package unpacking, exports
     /// and batch output: they are checked where the target is created or written.
     pub(crate) write_roots: Option<Roots>,
-    /// The write folders of the confined requests that started audio recording. A take is checked
-    /// against them when it starts and when it is kept, because the bridge restores the previous
-    /// roots before a frame starts the capture. Cleared once the take is kept and Record is off.
-    pub(crate) record_roots: Vec<std::path::PathBuf>,
+    /// The write folders of each confined request that started audio recording, one set per request.
+    /// A take is checked against every set when it starts and when it is kept, because the bridge
+    /// restores the previous roots before a frame starts the capture. Cleared once the take is kept
+    /// and Record is off.
+    pub(crate) record_roots: Vec<Vec<std::path::PathBuf>>,
     pub project: Arc<Project>,
     /// Earlier states, oldest first, each with the label of the command that left it and whether
     /// that step put playlist tracks elsewhere: an undo or redo of such a step disarms the armed
@@ -1242,7 +1243,8 @@ impl Session {
     /// After a command in a confined session (read or write roots set): when it started a take (it
     /// armed Record, switched audio recording on while armed, or began playback while Record was
     /// armed), the take is pinned to the session's write folders. A refused folder, or a session
-    /// without write folders, undoes the command's Record arm and restores audio recording.
+    /// without write folders, undoes the command: audio recording, Record and playback go back to
+    /// `before`, and playback the command started is stopped.
     /// `before` is audio recording, Record and playback as they were when the command began.
     fn confine_started_recording(&mut self, before: (bool, bool, bool)) -> Result<()> {
         let (audio_before, armed_before, playing_before) = before;
@@ -1254,8 +1256,11 @@ impl Session {
         }
         let folders: Vec<std::path::PathBuf> = self.write_roots.as_ref().map(|roots| roots.write().to_vec()).unwrap_or_default();
         self.pin_record_roots(&folders).inspect_err(|_| {
-            self.live.armed = false;
-            self.record_audio = audio_before;
+            if !playing_before && self.with_renderer(|r| r.playing) {
+                self.with_renderer(|r| r.stop());
+            }
+            (self.record_audio, self.live.armed) = (audio_before, armed_before);
+            self.sync();
         })
     }
 

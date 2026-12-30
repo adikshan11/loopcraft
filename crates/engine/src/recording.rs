@@ -807,11 +807,11 @@ impl Session {
         Ok(dir)
     }
 
-    /// Checks `path` for writing against every write-root set in force: the folders pinned by
-    /// confined requests that started a take, and the roots of the request running now. All must allow it.
+    /// Checks `path` for writing against every write-root set in force: each set pinned by a
+    /// confined request that started a take, and the roots of the request running now. All must allow it.
     fn check_record_write(&self, path: &Path) -> Result<()> {
-        if !self.record_roots.is_empty() {
-            let pinned = Roots::new(&[], &self.record_roots).map_err(|e| Error::BadParam(e.to_string()))?;
+        for set in &self.record_roots {
+            let pinned = Roots::new(&[], set).map_err(|e| Error::BadParam(e.to_string()))?;
             pinned.check(path, Access::Write).map_err(|e| Error::BadParam(e.to_string()))?;
         }
         if let Some(roots) = &self.write_roots {
@@ -828,10 +828,8 @@ impl Session {
             return Err(Error::BadParam("Record needs write_roots: takes are kept in the recordings folder beside the project".into()));
         }
         let previous = self.record_roots.clone();
-        for folder in folders {
-            if !self.record_roots.contains(folder) {
-                self.record_roots.push(folder.clone());
-            }
+        if !self.record_roots.iter().any(|set| set.as_slice() == folders) {
+            self.record_roots.push(folders.to_vec());
         }
         if let Err(e) = self.recordings_dir() {
             self.record_roots = previous;
@@ -1168,7 +1166,7 @@ mod tests {
         let elsewhere = dir.join("elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
         assert!(s.pin_record_roots(std::slice::from_ref(&elsewhere)).is_err(), "a pin that does not cover the recordings folder must fail");
-        assert_eq!(s.record_roots, vec![inside.clone()], "the earlier pin stays as it was");
+        assert_eq!(s.record_roots, vec![vec![inside.clone()]], "the earlier pin stays as it was");
         s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
         assert!(s.recordings_dir().is_ok(), "a recordings folder inside the pinned folder is allowed");
         let _ = std::fs::remove_dir_all(&dir);
