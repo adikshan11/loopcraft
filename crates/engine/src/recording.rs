@@ -1146,9 +1146,7 @@ mod tests {
         let (inside, outside) = (dir.join("inside"), dir.join("outside"));
         std::fs::create_dir_all(&inside).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
-        let mut s = Session::default();
-        s.record_audio = true;
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        let mut s = Session { record_audio: true, write_roots: Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap()), ..Session::default() };
         s.pin_record_roots().unwrap();
         // The request ends: its roots are restored, and the project is now saved outside them.
         s.write_roots = None;
