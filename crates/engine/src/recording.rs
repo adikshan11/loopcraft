@@ -1193,6 +1193,23 @@ mod tests {
     }
 
     /// A session whose project is "saved" in its own temporary folder.
+    /// A refused command is a failed command: the project, the audio recording and Record are as they
+    /// were before it, even though the command had already begun the take.
+    #[test]
+    fn a_refused_command_leaves_the_project_and_record_as_they_were() {
+        let (mut s, dir) = session("refused-command");
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        let project = s.project.clone();
+        assert!(s.execute("tools.recordAudio", &json!({})).is_err(), "a take outside the write folders is refused");
+        assert!(!s.record_audio && !s.live.armed, "audio recording and Record are as they were");
+        assert!(std::sync::Arc::ptr_eq(&project, &s.project), "the project is as it was");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn session(name: &str) -> (Session, PathBuf) {
         let dir = std::env::temp_dir().join(format!("loopcraft-recording-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

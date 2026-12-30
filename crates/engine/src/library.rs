@@ -281,6 +281,8 @@ fn find_files(query: &str, limit: usize, read_roots: Option<&craft_mcp::roots::R
         if allowed(&dir) {
             push(&mut queue, 0, dir);
         } else if let Some(roots) = read_roots
+            // Only a folder that holds a read root is looked at on disk: an unrelated folder the grants refuse is not touched.
+            && roots.read().iter().any(|root| root.starts_with(&dir))
             && let Ok(canon_dir) = std::fs::canonicalize(&dir)
         {
             // When a configured library folder contains a read root, start from that root so

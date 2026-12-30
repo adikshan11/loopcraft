@@ -150,7 +150,13 @@ pub(crate) fn mark(s: &mut Session, n: &Value, p: &Value) -> Result<Value> {
     Ok(json!({"installed": at, "key": key, "favorite": options.favorite_installed.contains(&key), "hidden": options.hidden_installed.contains(&key)}))
 }
 
+/// Looks again for installed plugins in the configured and standard folders; refused for a confined session.
 fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
+    // A scan reads every configured plugin folder and the standard ones, none of which a confined
+    // request's grants cover: a confined session does not start one.
+    if s.read_roots.is_some() {
+        return Err(Error::BadParam("a plugin scan reads folders outside the agent's file grants; the user looks for plugins in the app".into()));
+    }
     if !start_scan(s.prefs().workspace.plugin_folders) {
         return Err(Error::BadParam("this build of LoopCraft does not look for installed plugins".into()));
     }
@@ -227,6 +233,8 @@ fn found(p: &Value) -> Result<Found> {
 /// effect on the mixer track `insert`.
 fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
     let found = found(p)?;
+    // The plugin file is opened to load it, so a confined session loads only one its read roots allow.
+    s.check_read(std::path::Path::new(&found.path))?;
     if found.instrument {
         crate::commands::room_in_rack(s, 1)?;
     }

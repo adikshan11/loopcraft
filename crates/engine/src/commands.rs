@@ -583,8 +583,19 @@ fn save_path(s: &Session, p: &Value) -> Result<String> {
     Ok(path)
 }
 
+/// Saves the open project to its path. A confined session may overwrite a project only when the backup
+/// of what it replaces lands inside its write folders.
 fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
     let path = save_path(s, p)?;
+    // An overwrite keeps a backup in the backup folder, which is outside the write folders unless
+    // the session's roots say otherwise: a confined session overwrites only when that folder is inside them.
+    if let Some(roots) = &s.write_roots
+        && std::path::Path::new(&path).is_file()
+        && let Some(backups) = crate::workspace::backup_folder()
+        && roots.check(&backups, craft_mcp::roots::Access::Write).is_err()
+    {
+        return Err(Error::BadParam(format!("cannot overwrite {path}: its backup would go to {}, outside the write folders", backups.display())));
+    }
     let json = project_bytes(s)?;
     let out = crate::workspace::write_project(&path, &json).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     Ok(finish_save(s, path, out))

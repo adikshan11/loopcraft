@@ -1020,19 +1020,23 @@ impl Session {
 
     /// Checks `path` against the session's write roots when confined.
     pub(crate) fn check_write(&self, path: &std::path::Path) -> Result<std::path::PathBuf> {
-        Self::check_root(self.write_roots.as_ref(), path, Access::Write)
+        let resolved = Self::check_root(self.write_roots.as_ref(), path, Access::Write)?;
+        // A write folder is not a file to write: the staged copy of a write beside it would be outside it.
+        if self.write_roots.as_ref().is_some_and(|roots| roots.write().iter().any(|root| root == &resolved)) {
+            return Err(Error::BadParam(format!("{} is a write folder itself, not a file to write", resolved.display())));
+        }
+        Ok(resolved)
     }
 
     /// Runs a command by id. A failed command leaves the project untouched. Pass `"drag": "<key>"`
     /// in `params` to merge a continuous gesture (a knob drag) into one undo step. A confined
-    /// session refuses a command that starts a take outside its write folders.
+    /// session refuses a command that starts a take outside its write folders; the refusal is a
+    /// failure of the command, so it leaves the project, history and Record as they were.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
-        let before = (self.record_audio, self.live.armed, self.with_renderer(|r| r.playing));
-        let result = self.execute_command(id, params);
-        self.confine_started_recording(before).and(result)
+        self.execute_command(id, params)
     }
 
-    /// [`Session::execute`] without the recording check.
+    /// [`Session::execute`] without the entry point's extra steps.
     fn execute_command(&mut self, id: &str, params: &Value) -> Result<Value> {
         if let Some(check) = &self.command_guard {
             check(id, params)?;
@@ -1059,6 +1063,8 @@ impl Session {
         self.undo.last().filter(|_| self.last_drag.as_ref() == Some(&key)).map(|(began, ..)| began)
     }
 
+    /// Runs command `id`, storing its result as one undo step. A failure, including a refused recording
+    /// start, rolls the project, the selection and the armed track back to how they were.
     fn run(&mut self, id: &str, params: &Value) -> Result<Value> {
         let cmd = COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
         // A save keeps the plugins' own state in the open project too, before the snapshot the
@@ -1081,7 +1087,10 @@ impl Session {
             from_base = true;
         }
         autoedit::leaving(self, id, params);
-        let result = (cmd.run)(self, params);
+        // Record and playback as the command found them: a confined command that starts a take it
+        // may not keep fails here, inside this command, so the rollback below undoes the whole of it.
+        let recording_before = (self.record_audio, self.live.armed, self.with_renderer(|r| r.playing));
+        let result = (cmd.run)(self, params).and_then(|value| self.confine_started_recording(recording_before).map(|()| value));
         if result.is_err() {
             // What it let go of comes back as it was.
             self.unkept.clear();
@@ -1250,7 +1259,10 @@ impl Session {
         let (audio_before, armed_before, playing_before) = before;
         let recording = self.record_audio && self.live.armed;
         let playing = self.with_renderer(|r| r.playing);
-        let started = recording && (!(audio_before && armed_before) || (!playing_before && playing));
+        // Audio recording with the song playing: a record marker may arm Record during this playback,
+        // and the take it starts is written where the pinned folders allow, so they are pinned now.
+        let armable = self.record_audio && playing;
+        let started = armable || (recording && (!(audio_before && armed_before) || (!playing_before && playing)));
         if !started || (self.read_roots.is_none() && self.write_roots.is_none()) {
             return Ok(());
         }

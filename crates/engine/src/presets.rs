@@ -632,7 +632,13 @@ fn kind_param(p: &Value) -> Result<Option<PluginKind>> {
     text(p, "kind").map(|id| PluginKind::from_id(id).ok_or_else(|| Error::BadParam(format!("unknown plugin kind '{id}'")))).transpose()
 }
 
-fn list(_: &mut Session, p: &Value) -> Result<Value> {
+/// Lists the factory presets, then the user's, of the kind asked for; refused for a confined session,
+/// because the user's presets are read from folders outside its grants.
+fn list(s: &mut Session, p: &Value) -> Result<Value> {
+    // The user's preset folders are outside a confined session's grants, and listing them reads them.
+    if s.read_roots.is_some() {
+        return Err(Error::BadParam("preset.list also lists the user's presets, which are outside the agent's file grants".into()));
+    }
     let kind = kind_param(p)?;
     let wanted = |k: PluginKind| kind.is_none_or(|kind| kind == k);
     let entry = |kind: PluginKind, name: &str, user: bool| json!({"kind": kind.id(), "name": name, "user": user});

@@ -35,6 +35,11 @@ impl Backend for Scoped {
         if id == "script.run" {
             return Err("Use the headless server for scripts. The running app cannot check each nested command against the bridge's file grants.".into());
         }
+        // The bridge adds its grants to the request, so the request must be an object (and so must
+        // its params, which the check reads): anything else is refused here, not at an index.
+        if method == "engine.execute" && (!request.is_object() || !(params.is_object() || params.is_null())) {
+            return Err("engine.execute needs an object request whose params are an object".into());
+        }
         let normalized = check_and_normalize(&self.roots, id, params)?;
         if method == "engine.execute" {
             let mut held = request.clone();
@@ -62,6 +67,10 @@ fn check_path_str(roots: &Roots, raw: &str, access: Access) -> Result<String, St
 /// checks that form with `added_ext` appended.
 fn check_write_with_ext(roots: &Roots, raw: &str, added_ext: Option<&str>) -> Result<String, String> {
     let resolved = check_path_str(roots, raw, Access::Write)?;
+    // A write folder is not a file to write: a staged copy of a write beside it would be outside the grant.
+    if roots.write().iter().any(|root| root.as_path() == Path::new(&resolved)) {
+        return Err(format!("{resolved} is a write folder itself, not a file to write"));
+    }
     let Some(ext) = added_ext else {
         return Ok(resolved);
     };
@@ -139,6 +148,20 @@ pub(crate) fn check_and_normalize(roots: &Roots, id: &str, params: &Value) -> Re
     ) || (id.starts_with("script.") && params.get("name").is_some_and(|v| !v.is_null()))
     {
         return Err(format!("{id} uses implicit paths outside the agent's file grants"));
+    }
+
+    // These list folders that no grant covers: the user's templates and presets, by name.
+    if matches!(id, "file.templates" | "preset.list") {
+        return Err(format!("{id} lists folders outside the agent's file grants"));
+    }
+    // A template by name is read from the user's folder first, where a starter of the same name is
+    // shadowed by it: an agent gets only the two built-in templates, which no folder can replace.
+    if id == "file.newFromTemplate" {
+        let own = params.get("own").and_then(Value::as_bool).unwrap_or(false);
+        let name = params.get("template").and_then(Value::as_str).unwrap_or("empty");
+        if own || !matches!(name, "basic" | "empty") {
+            return Err("An agent can start only the built-in 'basic' or 'empty' project; the user's and starter templates are outside its grants.".into());
+        }
     }
 
     // These commands only match stored strings and never open the parameter as a filesystem path.
@@ -611,6 +634,39 @@ mod tests {
     }
 
     /// Verifies headless confinement closes `file.recent`, `file.open` on `.zip`, `file.exportZip`,
+    /// Listing and by-name template and preset reads that reach the user's own folders are refused
+    /// for an agent: those folders are not inside any grant.
+    #[test]
+    fn user_template_and_preset_folders_are_not_listed_or_read_by_an_agent() {
+        let (dir, _read, write, _other, roots) = temp_roots("user-folders");
+        assert!(check(&roots, "file.save", &json!({"path": write.to_string_lossy()})).is_err(), "a write folder is not a file to write");
+        assert!(check(&roots, "file.templates", &json!({})).is_err());
+        assert!(check(&roots, "preset.list", &json!({"kind": "fm"})).is_err());
+        assert!(check(&roots, "file.newFromTemplate", &json!({"template": "recording-session"})).is_err());
+        assert!(check(&roots, "file.newFromTemplate", &json!({"template": "basic"})).is_ok());
+        assert!(check(&roots, "file.newFromTemplate", &json!({"template": "empty"})).is_ok());
+        assert!(check(&roots, "file.newFromTemplate", &json!({"own": true, "template": "basic"})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bridged engine request that is not an object, or whose params are not one, is refused
+    /// with an error and never reaches the app: it must not panic while the bridge adds its grants.
+    #[test]
+    fn bridged_engine_requests_that_are_not_objects_are_refused_not_panicked() {
+        let (dir, read, write, _other, roots) = temp_roots("bridge-shape");
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut scoped =
+            Scoped { backend: Box::new(RecordingBackend { calls: captured.clone() }), roots, read: vec![read.clone()], write: vec![write.clone()] };
+        for request in [json!([1, 2]), json!("file.save"), json!(3), json!(true), json!(null)] {
+            assert!(scoped.call("engine.execute", &request).is_err(), "{request} must be refused");
+        }
+        for params in [json!([1]), json!("song"), json!(4)] {
+            assert!(scoped.call("engine.execute", &json!({"command": "file.save", "params": params})).is_err(), "{params} must be refused");
+        }
+        assert!(captured.lock().unwrap().is_empty(), "no refused request reaches the app");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `file.exportData`, project-relative writes, `browser.search`, and `audio.batch` symlinks.
     #[test]
     fn headless_session_closes_indirect_reads_and_writes() {

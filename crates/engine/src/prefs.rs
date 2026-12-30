@@ -945,8 +945,11 @@ fn recent(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"recent": []}));
     }
     if p.get("index").is_none() {
+        // A confined session lists, and checks the existence of, only the projects its read roots allow:
+        // a path outside them is not shown and not stat'ed.
         let listed = |path: &String| json!({"path": path, "exists": std::path::Path::new(path).is_file()});
-        return Ok(json!({"recent": prefs.recent_projects.iter().map(listed).collect::<Vec<_>>()}));
+        let allowed = prefs.recent_projects.iter().filter(|path| s.check_read(std::path::Path::new(path)).is_ok());
+        return Ok(json!({"recent": allowed.map(listed).collect::<Vec<_>>()}));
     }
     let i = index(p, "index", 0)?;
     let path = prefs.recent_projects.get(i).cloned().ok_or_else(|| missing("recent project", i))?;
