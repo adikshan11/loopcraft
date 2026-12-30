@@ -11,11 +11,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use loopcraft_project::{Note, PPQ, STEP, Tick};
+use loopcraft_project::{NOTE_COLORS, Note, PPQ, STEP, Tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, apply_note, cmd, flag, index, need, notes_mut, text};
+use crate::commands::{Command, apply_note, cmd, flag, index, missing, need, notes_mut, scoped, text, whole};
 use crate::{Error, Result, Session};
 
 macro_rules! addressed {
@@ -23,6 +23,10 @@ macro_rules! addressed {
         concat!("channel?, pattern?, indexes? (all when omitted)", $rest)
     };
 }
+
+/// The scope of the commands whose shortcuts work over the piano roll, which runs them on its
+/// selection and its current colour (see [`Command::scope`]).
+pub const PIANO_ROLL: &str = "pianoRoll";
 
 pub const COMMANDS: &[Command] = &[
     cmd("piano.scale", "Piano roll scale", "", "", "scale? (scale name or off), root? (0–11), draw?, midi?, typing? (snap to scale)", set_scale),
@@ -185,9 +189,32 @@ pub const COMMANDS: &[Command] = &[
         "channel?, pattern?, start?, end? (ticks; the piano roll's time selection when omitted): the channel's notes in the range go, a note across an edge loses what lies inside, and later notes move earlier to close the gap",
         delete_space,
     ),
+    scoped(
+        PIANO_ROLL,
+        cmd(
+            "pianoRoll.timeOfNotes",
+            "Time selection from notes",
+            "",
+            "Ctrl+Enter",
+            "channel?, pattern?, indexes (a list of note indexes): the piano roll's time selection runs from the earliest of their starts to the latest of their ends; an empty list leaves it as it is",
+            time_of_notes,
+        ),
+    ),
     cmd("note.mute", "Mute notes", "", "", addressed!(", muted? (each note toggles when omitted)"), |s, p| switch(s, p, "muted", |n| &mut n.muted)),
     cmd("note.slide", "Slide notes", "", "", addressed!(", on? (each note toggles when omitted)"), |s, p| switch(s, p, "on", |n| &mut n.slide)),
     cmd("note.porta", "Portamento notes", "", "", addressed!(", on? (each note toggles when omitted)"), |s, p| switch(s, p, "on", |n| &mut n.porta)),
+    scoped(PIANO_ROLL, cmd("note.color", "Change color", "", "Alt+C", addressed!(", color (0–15: the colour group the notes join)"), recolor)),
+    scoped(
+        PIANO_ROLL,
+        cmd(
+            "note.selectColor",
+            "Select by color",
+            "",
+            "Shift+C",
+            "channel?, pattern?, color (0–15): the indexes of the notes in that colour group",
+            select_color,
+        ),
+    ),
     cmd("note.transpose", "Transpose notes", "", "", addressed!(", semitones (shortened where the notes would leave the keyboard)"), transpose),
     cmd("note.setLength", "Set note length", "", "", addressed!(", len (ticks)"), set_length),
     cmd("note.fine", "Fine-tune notes", "", "", addressed!(", cents (-100–100)"), fine),
@@ -206,7 +233,7 @@ pub const COMMANDS: &[Command] = &[
         "Stamp notes",
         "",
         "",
-        "channel?, pattern?, start (ticks), key, len?, vel?, pan? (as note.add), kind (a chord of note.chord, or \"scale\": a run up the scale from the key), scale? (the run's, as note.scale's kind; default major)",
+        "channel?, pattern?, start (ticks), key, len?, vel?, pan?, color? (as note.add), kind (a chord of note.chord, or \"scale\": a run up the scale from the key), scale? (the run's, as note.scale's kind; default major)",
         stamp,
     ),
 ];
@@ -325,7 +352,7 @@ fn picked<'a>(s: &'a mut Session, p: &Value) -> Result<(&'a mut Vec<Note>, Vec<u
         .as_array()
         .ok_or_else(|| bad("'indexes' must be a list of note indexes".into()))?
         .iter()
-        .map(|v| crate::commands::whole(v).filter(|i| *i < len).ok_or_else(|| Error::NotFound(format!("note {v}"))))
+        .map(|v| whole(v).filter(|i| *i < len).ok_or_else(|| Error::NotFound(format!("note {v}"))))
         .collect::<Result<Vec<_>>>()?;
     out.sort_unstable();
     out.dedup();
@@ -607,10 +634,11 @@ fn strum(s: &mut Session, p: &Value) -> Result<Value> {
         }
         for (step, i) in (0i64..).zip(group) {
             let Some(n) = notes.get_mut(i) else { continue };
-            // Later tones start later but end where they did, so none can pass its own end.
-            let shift = (step * amount.abs()).clamp(0, (i64::from(n.len) - 1).max(0)) as u32;
-            n.start = n.start.saturating_add(shift).min(loopcraft_project::MAX_TICK);
-            n.len = n.len.saturating_sub(shift).max(1);
+            // Keep the end fixed even when the last legal start comes before it.
+            let room = (MAX_TICK - i64::from(n.start)).min(i64::from(n.len) - 1).max(0);
+            let shift = (step * amount.abs()).min(room) as u32;
+            n.start += shift;
+            n.len -= shift;
             changed += usize::from(shift > 0);
         }
     }
@@ -970,7 +998,11 @@ fn glue(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(n) = notes.get(i).cloned() else { continue };
         match head.and_then(|h| notes.get_mut(h)) {
             Some(h) if h.key == n.key && i64::from(n.start) <= end(h) => {
-                h.len = to_len(end(h).max(end(&n)) - i64::from(h.start));
+                let len = end(h).max(end(&n)) - i64::from(h.start);
+                if len > MAX_TICK {
+                    return Err(bad(format!("the joined note would be longer than {MAX_TICK} ticks")));
+                }
+                h.len = len as u32;
                 gone.push(i);
             }
             _ => head = Some(i),
@@ -1028,6 +1060,24 @@ fn delete_space(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"start": from, "end": to, "removed": removed}))
 }
 
+/// The time `notes` take up, from the earliest start to the latest end; `None` for no notes.
+pub fn time_of<'a>(notes: impl Iterator<Item = &'a Note>) -> Option<(Tick, Tick)> {
+    notes.map(|n| (n.start, n.start.saturating_add(n.len))).reduce(|(a, b), (start, end)| (a.min(start), b.max(end)))
+}
+
+/// Sets the time selection to the time the named notes take up; with none named it stays.
+fn time_of_notes(s: &mut Session, p: &Value) -> Result<Value> {
+    let list = p.get("indexes").and_then(Value::as_array).ok_or_else(|| bad("'indexes' must be a list of note indexes".into()))?;
+    let (ch, pattern) = (index(p, "channel", s.channel)?, index(p, "pattern", s.pattern)?);
+    let id = s.project.channels.get(ch).ok_or_else(|| missing("channel", ch))?.id;
+    let notes = s.project.patterns.get(pattern).ok_or_else(|| missing("pattern", pattern))?.notes.get(&id).map_or(&[][..], Vec::as_slice);
+    let picked = list.iter().map(|v| whole(v).and_then(|i| notes.get(i)).ok_or_else(|| Error::NotFound(format!("note {v}")))).collect::<Result<Vec<_>>>()?;
+    if let Some(range) = time_of(picked.into_iter()) {
+        s.view.piano.range = Some(range);
+    }
+    Ok(json!({"range": s.view.piano.range}))
+}
+
 /// A switch parameter: on, off, or left out.
 fn on_or_off(p: &Value, key: &str) -> Result<Option<bool>> {
     match p.get(key).filter(|v| !v.is_null()) {
@@ -1044,6 +1094,28 @@ fn switch(s: &mut Session, p: &Value, key: &str, of: fn(&mut Note) -> &mut bool)
         let on = of(n);
         *on = to.unwrap_or(!*on);
     }))
+}
+
+/// The colour group `color` names, 0 to [`NOTE_COLORS`] − 1.
+fn color_of(p: &Value) -> Result<u8> {
+    let color = p.get("color").and_then(whole).and_then(|c| u8::try_from(c).ok()).filter(|c| *c < NOTE_COLORS);
+    color.ok_or_else(|| bad(format!("'color' must be a whole number from 0 to {}", NOTE_COLORS - 1)))
+}
+
+fn recolor(s: &mut Session, p: &Value) -> Result<Value> {
+    let color = color_of(p)?;
+    let (notes, indexes) = picked(s, p)?;
+    Ok(change(notes, &indexes, |n| n.color = color))
+}
+
+/// Finds the notes of one colour group; changes nothing, as `note.stacked`.
+fn select_color(s: &mut Session, p: &Value) -> Result<Value> {
+    let color = color_of(p)?;
+    let (ch, pat) = (index(p, "channel", s.channel)?, index(p, "pattern", s.pattern)?);
+    let id = s.project.channels.get(ch).ok_or_else(|| missing("channel", ch))?.id;
+    let notes = s.project.patterns.get(pat).ok_or_else(|| missing("pattern", pat))?.notes.get(&id);
+    let found: Vec<usize> = notes.into_iter().flatten().enumerate().filter(|(_, n)| n.color == color).map(|(i, _)| i).collect();
+    Ok(json!({"indexes": found}))
 }
 
 fn transpose(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1234,6 +1306,9 @@ pub struct State {
     pub slide: bool,
     /// The notes the draw and paint tools lay down are portamento notes ([`Note::porta`]).
     pub porta: bool,
+    /// The current colour group ([`Note::color`]): what the notes drawn, painted and stamped
+    /// join, what Change color gives the notes and what Select by color picks.
+    pub color: u8,
     /// What notes snap to here; `None` follows the toolbar's snap ([`crate::View::snap`]).
     pub snap: Option<crate::views::Snap>,
 }
@@ -1257,6 +1332,7 @@ impl Default for State {
             ghosts: true,
             slide: false,
             porta: false,
+            color: 0,
             snap: None,
         }
     }
@@ -1698,6 +1774,14 @@ mod tests {
     }
 
     #[test]
+    fn strum_shortens_a_note_only_by_the_ticks_it_can_move() {
+        let last = loopcraft_project::MAX_TICK;
+        let mut s = session(&[(last - 2, 96, 60), (last - 2, 96, 64), (last, 96, 67), (last, 96, 71)]);
+        assert_eq!(run(&mut s, "note.strum", json!({"amount": 6}))["changed"], 1);
+        assert_eq!(notes(&s), [(last - 2, 96, 60), (last, 94, 64), (last, 96, 67), (last, 96, 71)]);
+    }
+
+    #[test]
     fn strum_alternates_chords_past_lone_notes_and_undoes() {
         let source = [(0, 96, 60), (0, 96, 64), (0, 96, 67), (96, 48, 72), (192, 96, 60), (192, 96, 64), (192, 96, 67), (384, 96, 62), (384, 96, 65)];
         let mut s = session(&source);
@@ -1779,6 +1863,23 @@ mod tests {
     }
 
     #[test]
+    fn glue_keeps_both_notes_when_their_full_span_will_not_fit() {
+        let limit = loopcraft_project::MAX_TICK;
+        // A shorter pair is processed first. A failed join must also roll that edit back.
+        let source = [(0, 48, 60), (48, 48, 60), (0, limit, 64), (limit, 1, 64)];
+        let mut s = session(&source);
+        let steps = s.history().0.len();
+        assert!(s.execute("note.glue", &json!({})).is_err());
+        assert_eq!(notes(&s), source);
+        assert_eq!(s.history().0.len(), steps);
+
+        // The limit applies to the length. A late note can end past the last legal start.
+        let mut s = session(&[(0, limit - 1, 60), (limit - 1, 1, 60), (limit - 96, 96, 64), (limit, 96, 64)]);
+        assert_eq!(run(&mut s, "note.glue", json!({}))["removed"], 2);
+        assert_eq!(notes(&s), [(0, limit, 60), (limit - 96, 192, 64)]);
+    }
+
+    #[test]
     fn slice_cuts_spanning_notes_and_glue_joins_them_again() {
         let source = [(0, 96, 60), (48, 96, 64), (96, 24, 60), (200, 24, 60)];
         let mut s = session(&source);
@@ -1848,6 +1949,51 @@ mod tests {
     }
 
     #[test]
+    fn color_groups_change_on_the_addressed_notes_or_all_and_select_their_notes() {
+        let mut s = session(&[(0, 24, 60), (24, 24, 62), (48, 24, 64)]);
+        let colors = |s: &Session| stored(s).iter().map(|n| n.color).collect::<Vec<_>>();
+        // Drawn in the current group.
+        for start in [96, 120] {
+            run(&mut s, "note.add", json!({"start": start, "key": 60, "color": 3}));
+        }
+        assert_eq!(colors(&s), [0, 0, 0, 3, 3]);
+        // Saved and opened again, they keep it.
+        let saved = serde_json::to_string(&*s.project).unwrap();
+        assert_eq!(serde_json::from_str::<loopcraft_project::Project>(&saved).unwrap(), *s.project);
+        // Finding a group's notes changes nothing.
+        let undo = s.history().0.len();
+        assert_eq!(run(&mut s, "note.selectColor", json!({"color": 3}))["indexes"], json!([3, 4]));
+        assert_eq!(run(&mut s, "note.selectColor", json!({"color": 9}))["indexes"], json!([]));
+        assert_eq!(s.history().0.len(), undo);
+        // The addressed notes join a group as one undo step.
+        assert_eq!(run(&mut s, "note.color", json!({"color": 3, "indexes": [1]}))["changed"], 1);
+        assert_eq!(colors(&s), [0, 3, 0, 3, 3]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(colors(&s), [0, 0, 0, 3, 3]);
+        // With none addressed, every note does.
+        assert_eq!(run(&mut s, "note.color", json!({"color": 3}))["changed"], 3);
+        assert_eq!(colors(&s), [3; 5]);
+        // The group travels with a note through copy and paste, duplicate and the tools that copy it.
+        run(&mut s, "note.color", json!({"color": 5, "indexes": [0]}));
+        run(&mut s, "edit.copy", json!({"indexes": [0]}));
+        run(&mut s, "edit.paste", json!({"start": 192}));
+        run(&mut s, "note.duplicate", json!({"indexes": [5]}));
+        run(&mut s, "note.slice", json!({"tick": 228, "indexes": [6]}));
+        assert_eq!(colors(&s)[5..], [5, 5, 5]);
+        // A stamp and a note written at the keyboard's cursor are laid down in it too.
+        let made = |s: &Session, out: Value| {
+            out["indexes"].as_array().into_iter().flatten().filter_map(Value::as_u64).map(|i| stored(s)[i as usize].color).collect::<Vec<_>>()
+        };
+        let chord = run(&mut s, "note.stamp", json!({"start": 384, "key": 60, "kind": "major", "color": 7}));
+        assert_eq!(made(&s, chord), [7, 7, 7]);
+        let typed = run(&mut s, "pianoRoll.addNote", json!({"start": 480, "key": 60, "color": 2}));
+        assert_eq!(made(&s, typed), [2]);
+        // A note given a group past the last is in the last.
+        run(&mut s, "note.set", json!({"index": 0, "color": 99}));
+        assert_eq!(stored(&s)[0].color, 15);
+    }
+
+    #[test]
     fn transpose_moves_every_note_alike_and_stops_at_the_keyboard_ends() {
         let mut s = session(&[(0, 24, 60), (0, 24, 64), (0, 24, 120)]);
         assert_eq!(run(&mut s, "note.transpose", json!({"semitones": -12, "indexes": [0, 1]}))["changed"], 2);
@@ -1893,7 +2039,8 @@ mod tests {
                 release: 0.0,
                 muted: false,
                 slide: false,
-                porta: false
+                porta: false,
+                color: 0
             }
         );
     }
@@ -1901,7 +2048,7 @@ mod tests {
     #[test]
     fn empty_selections_and_empty_patterns_change_nothing() {
         let params = |extra: Value| {
-            let mut p = json!({"snap": "step", "kind": "major", "amount": 6, "axis": "time", "root": 0, "tick": 10, "velocity": 1, "timing": 9, "semitones": 3, "len": 7, "cents": 5, "every": 2, "rate": 1, "depth": 0.5, "key": 0, "scale": "major", "end": 96, "by": 24});
+            let mut p = json!({"snap": "step", "kind": "major", "amount": 6, "axis": "time", "root": 0, "tick": 10, "velocity": 1, "timing": 9, "semitones": 3, "len": 7, "cents": 5, "every": 2, "rate": 1, "depth": 0.5, "key": 0, "scale": "major", "end": 96, "by": 24, "color": 3});
             p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             p
         };
@@ -2029,6 +2176,12 @@ mod tests {
             ("note.mute", json!({"indexes": [9]})),
             ("note.slide", json!({"on": "yes"})),
             ("note.porta", json!({"on": "yes"})),
+            ("note.color", json!({})),
+            ("note.color", json!({"color": 16})),
+            ("note.color", json!({"color": 1.5})),
+            ("note.color", json!({"color": 2, "indexes": [9]})),
+            ("note.selectColor", json!({"color": -1})),
+            ("note.selectColor", json!({"color": 0, "channel": 99})),
             ("note.props", json!({"porta": 1})),
             ("note.transpose", json!({})),
             ("note.transpose", json!({"semitones": 128})),
@@ -2224,7 +2377,8 @@ mod tests {
                 release: -0.75,
                 muted: true,
                 slide: true,
-                porta: true
+                porta: true,
+                color: 0
             }
         );
         // Relative filter changes stop at the ends of their range.
@@ -2298,6 +2452,21 @@ mod tests {
         // Without slicing, a note across the start stays as it is.
         run(&mut s, "pianoRoll.insertSpace", json!({"start": 96, "end": 120}));
         assert_eq!(notes(&s), [(0, 192, 60), (216, 24, 64), (48, 24, 67)]);
+    }
+
+    #[test]
+    fn the_time_selection_fits_the_named_notes_and_keeps_without_any() {
+        let mut s = session(&[(24, 120, 60), (72, 24, 64), (300, 24, 62)]);
+        s.view.piano.range = Some((0, 12));
+        let (before, history) = (s.project.clone(), s.history());
+        assert_eq!(run(&mut s, "pianoRoll.timeOfNotes", json!({"indexes": []}))["range"], json!([0, 12]));
+        assert_eq!(run(&mut s, "pianoRoll.timeOfNotes", json!({"indexes": [1, 0]}))["range"], json!([24, 144]));
+        assert_eq!(s.view.piano.range, Some((24, 144)));
+        assert_eq!((s.project.clone(), s.history()), (before, history), "the notes stay as they are, and no undo step is made");
+        for params in [json!({}), json!({"indexes": [3]}), json!({"indexes": ["0"]})] {
+            assert!(s.execute("pianoRoll.timeOfNotes", &params).is_err(), "{params}");
+            assert_eq!(s.view.piano.range, Some((24, 144)));
+        }
     }
 
     #[test]

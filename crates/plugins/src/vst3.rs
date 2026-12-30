@@ -225,20 +225,19 @@ impl Module {
     /// loaded as the crash left it, and the crash is the error.
     fn unload(&mut self) -> Result<(), u32> {
         let Some(library) = self.library.take() else { return Ok(()) };
-        let factory = self.factory.take();
+        // Nothing here is let go but step by step below: what a crash stops short of stays as it is.
+        let mut held = std::mem::ManuallyDrop::new((self.factory.take(), library));
         let crashed = self.crashed.load(Ordering::Acquire);
         if crashed != 0 {
-            std::mem::forget((factory, library));
             return Err(crashed);
         }
         // The factory is released while its code is still there, then the bundle is told it is let
         // go, and its library is closed last, each step only once the one before it did not crash.
         // (Left to go as a field, the factory would be released after the library is closed: a call
         // into code no longer there.)
-        if let Err(code) = guard::call(move || drop(factory)).and_then(|()| guard::call(|| library.exit())) {
-            std::mem::forget(library);
-            return Err(code);
-        }
+        let factory = held.0.take();
+        guard::call(move || drop(factory)).and_then(|()| guard::call(|| held.1.exit()))?;
+        let (_, library) = std::mem::ManuallyDrop::into_inner(held);
         // Closing it runs the bundle's own unloading code too.
         guard::call(move || drop(library))
     }
@@ -365,6 +364,8 @@ impl IComponentHandlerTrait for Handler {
 struct Stream {
     bytes: RefCell<Vec<u8>>,
     at: Cell<usize>,
+    /// It was handed more than a state may be, which it did not take.
+    full: Cell<bool>,
 }
 
 impl Class for Stream {
@@ -373,7 +374,7 @@ impl Class for Stream {
 
 impl Stream {
     fn of(bytes: Vec<u8>) -> ComWrapper<Stream> {
-        ComWrapper::new(Stream { bytes: RefCell::new(bytes), at: Cell::new(0) })
+        ComWrapper::new(Stream { bytes: RefCell::new(bytes), at: Cell::new(0), full: Cell::new(false) })
     }
 }
 
@@ -402,7 +403,11 @@ impl IBStreamTrait for Stream {
         let n = usize::try_from(count).unwrap_or(0);
         let mut bytes = self.bytes.borrow_mut();
         let at = self.at.get().min(bytes.len());
-        if buffer.is_null() || at + n > loopcraft_project::hosted::MAX_STATE {
+        if at + n > loopcraft_project::hosted::MAX_STATE {
+            self.full.set(true);
+            return kInvalidArgument;
+        }
+        if buffer.is_null() {
             return kInvalidArgument;
         }
         // SAFETY: the plugin hands `count` bytes at `buffer`.
@@ -828,9 +833,8 @@ pub(crate) struct Editor {
 /// One copy of a plugin, set up to play at one rate.
 ///
 /// Its fields are let go in the order they are declared: the processor before the component it
-/// is part of, as VST3 wants.
+/// is part of, as VST3 wants, and its bundle last.
 pub struct Instance {
-    module: Arc<Module>,
     processor: ComPtr<IAudioProcessor>,
     /// Its edit controller: a class of its own, or the component itself.
     controller: Option<ComPtr<IEditController>>,
@@ -849,11 +853,18 @@ pub struct Instance {
     active: AtomicBool,
     crashed: AtomicU32,
     latency: AtomicU32,
+    /// Its state was too large when last asked for ([`Instance::save`]).
+    too_large: AtomicBool,
+    /// Its component or controller failed to give its state when last asked ([`Instance::save`]).
+    failed: AtomicBool,
     editor: Mutex<Option<Editor>>,
     /// Its parameters as its controller described them once set up, by id, and the value (0..1)
     /// each had then.
     params: Vec<Param>,
     values: Vec<ParamValue>,
+    /// Last: the bundle's exit and the closing of its library must come after everything it made
+    /// is released.
+    module: Arc<Module>,
 }
 
 /// The most parameters read of one plugin.
@@ -932,6 +943,8 @@ impl Instance {
             active: AtomicBool::new(false),
             crashed: AtomicU32::new(0),
             latency: AtomicU32::new(0),
+            too_large: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             editor: Mutex::new(None),
             params: Vec::new(),
             values: Vec::new(),
@@ -1113,19 +1126,52 @@ impl Instance {
         Ok(())
     }
 
-    /// Its state as it saves it: the component's, then a separate controller's. Main thread.
+    /// Its state as it saves it: the component's, then a separate controller's. Main thread. None,
+    /// with `too_large` set, where either is more than a state may be: a part of it is not its state.
+    /// None too, with `failed` set, where either fails, but for a controller that has no state of
+    /// its own.
     pub fn save(&self) -> Option<Vec<u8>> {
-        let state = |save: &dyn Fn(*mut IBStream) -> tresult| -> Option<Vec<u8>> {
+        self.too_large.store(false, Ordering::Release);
+        self.failed.store(false, Ordering::Release);
+        let failed = || self.failed.store(true, Ordering::Release);
+        // The bytes, or what it answered instead; None where it crashed or gave too much.
+        let state = |save: &dyn Fn(*mut IBStream) -> tresult| -> Option<Result<Vec<u8>, tresult>> {
             let stream = Stream::of(Vec::new());
             let s = stream.as_com_ref::<IBStream>()?;
-            (self.call(|| save(s.as_ptr())).ok()? == kResultOk).then(|| stream.bytes.take())
+            let saved = self.call(|| save(s.as_ptr()));
+            // Also where it crashed after that.
+            if stream.full.get() {
+                self.too_large.store(true, Ordering::Release);
+                return None;
+            }
+            let Ok(saved) = saved else {
+                failed();
+                return None;
+            };
+            Some(if saved == kResultOk { Ok(stream.bytes.take()) } else { Err(saved) })
         };
         let component = &self.component;
         // SAFETY: the component's own state call, into our stream.
-        let own = state(&|s| unsafe { component.getState(s) })?;
-        let controller = self.controller.as_ref().filter(|_| self.separate);
-        // SAFETY: as above, for the controller.
-        let theirs = controller.and_then(|controller| state(&|s| unsafe { controller.getState(s) })).unwrap_or_default();
+        let own = match state(&|s| unsafe { component.getState(s) })? {
+            Ok(bytes) => bytes,
+            Err(answer) if answer == kNotImplemented => return None,
+            Err(_) => {
+                failed();
+                return None;
+            }
+        };
+        let theirs = match self.controller.as_ref().filter(|_| self.separate) {
+            // SAFETY: as above, for the controller.
+            Some(controller) => match state(&|s| unsafe { controller.getState(s) })? {
+                Ok(bytes) => bytes,
+                Err(answer) if answer == kNotImplemented => Vec::new(),
+                Err(_) => {
+                    failed();
+                    return None;
+                }
+            },
+            None => Vec::new(),
+        };
         let mut out = MAGIC.to_vec();
         out.extend_from_slice(&(own.len() as u32).to_le_bytes());
         out.extend(own);
@@ -1566,6 +1612,14 @@ impl Played for Vst3 {
 
     fn save(&mut self) -> Option<Vec<u8>> {
         self.saver().and_then(|read| read())
+    }
+
+    fn too_large(&self) -> bool {
+        self.instance.as_ref().is_some_and(|instance| instance.too_large.load(Ordering::Acquire))
+    }
+
+    fn failed(&self) -> bool {
+        self.instance.as_ref().is_some_and(|instance| instance.failed.load(Ordering::Acquire))
     }
 
     fn saver(&self) -> Option<Saver> {
