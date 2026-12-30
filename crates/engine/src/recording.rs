@@ -1165,7 +1165,9 @@ mod tests {
         s.pin_record_roots(std::slice::from_ref(&inside)).unwrap();
         s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
         assert!(s.recordings_dir().is_err(), "a recordings folder outside the pinned folder must be refused");
-        assert!(s.pin_record_roots(std::slice::from_ref(&outside)).is_err(), "a refused pin must fail");
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        assert!(s.pin_record_roots(std::slice::from_ref(&elsewhere)).is_err(), "a pin that does not cover the recordings folder must fail");
         assert_eq!(s.record_roots, vec![inside.clone()], "the earlier pin stays as it was");
         s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
         assert!(s.recordings_dir().is_ok(), "a recordings folder inside the pinned folder is allowed");
