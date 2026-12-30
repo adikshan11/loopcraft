@@ -433,7 +433,7 @@ mod tests {
         assert!(check(&roots, "file.open", &json!({"path": read.join("song.loopproj")})).is_ok());
         // Passing the write root itself to file.exportZip would append .zip to create a sibling.
         let sibling = check(&roots, "file.exportZip", &json!({"path": write})).unwrap_err();
-        assert!(sibling.contains("outside"), "{sibling}");
+        assert!(sibling.contains("write folder itself"), "{sibling}");
         assert!(check(&roots, "file.exportZip", &json!({"path": write.join("bundle")})).is_ok());
         // Passing write root itself to file.save would append .loopproj to create a sibling.
         assert!(check(&roots, "file.save", &json!({"path": write})).is_err());
