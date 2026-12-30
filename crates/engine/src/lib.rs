@@ -1253,10 +1253,9 @@ impl Session {
             return Ok(());
         }
         let folders: Vec<std::path::PathBuf> = self.write_roots.as_ref().map(|roots| roots.write().to_vec()).unwrap_or_default();
-        self.pin_record_roots(&folders).map_err(|e| {
+        self.pin_record_roots(&folders).inspect_err(|_| {
             self.live.armed = false;
             self.record_audio = audio_before;
-            e
         })
     }
 
