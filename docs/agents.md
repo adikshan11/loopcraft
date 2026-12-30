@@ -20,8 +20,17 @@ serves the Model Context Protocol on stdio with a headless session. Tools: `exec
 Both root options are required. Give the server the smallest input and output folders it needs.
 Use an explicit path to save. Run scripts in the headless session so that each command can be
 checked against the same grants. The bridge cannot enforce those checks inside an app script.
-A preset named over the bridge is looked up by the app, which holds the files it reads to the read
-roots; an app too old to do so refuses the command.
+Commands sent over the bridge run through `engine.executeConfined` with both `read_roots` and
+`write_roots`, and relative path arguments are resolved to absolute paths before forwarding; an app
+too old to accept `engine.executeConfined` (including one that only supports read-only
+`engine.executeWithin`) refuses the command. Project-relative writes (renders,
+recordings, audio edits) require the open project's `recordings` folder to lie inside a write root;
+use `file.saveAs` inside a write root first. `browser.search` returns only entries inside the read
+roots. `file.restoreBackup`, `file.backups`, `file.recover`, `file.revert`, `file.saveNewVersion`,
+`file.saveAsTemplate`, `preset.save`, `script.save`, `script.list`, named `script.*` calls, and
+`options.set` on `recent_projects` are refused under automation roots. Direct desktop UI actions
+(such as clicking a Browser entry in the running window to preview it) are not confined by the
+CLI bridge's roots.
 
 To drive the real window, start the app with a control port and bridge to it:
 

@@ -936,6 +936,7 @@ pub fn welcome(opened: bool) -> bool {
     !opened && with(|prefs| prefs.show_welcome)
 }
 
+/// Lists, clears or opens a recent project, checking the stored path against the session's read roots.
 fn recent(s: &mut Session, p: &Value) -> Result<Value> {
     let mut prefs = s.prefs();
     if flag(p, "clear")? == Some(true) {
@@ -949,6 +950,7 @@ fn recent(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let i = index(p, "index", 0)?;
     let path = prefs.recent_projects.get(i).cloned().ok_or_else(|| missing("recent project", i))?;
+    s.check_read(std::path::Path::new(&path))?;
     if !std::path::Path::new(&path).is_file() {
         prefs.recent_projects.remove(i);
         commit(s, prefs)?;

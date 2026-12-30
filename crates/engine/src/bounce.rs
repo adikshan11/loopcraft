@@ -135,7 +135,9 @@ fn renders_dir(s: &Session) -> Result<PathBuf> {
         Some(path) => Path::new(path).parent().map(Path::to_path_buf),
         None => autosave::data_dir(),
     };
-    base.map(|dir| dir.join("recordings")).ok_or_else(|| Error::Io("no folder to keep rendered audio in: save the project first".into()))
+    let dir = base.map(|dir| dir.join("recordings")).ok_or_else(|| Error::Io("no folder to keep rendered audio in: save the project first".into()))?;
+    s.check_write(&dir).map_err(|e| Error::BadParam(format!("cannot write to {}: {e}; use file.saveAs inside a write root first", dir.display())))?;
+    Ok(dir)
 }
 
 /// Renders one pattern through the whole mix (so effects are in it, the master's unless
@@ -158,6 +160,8 @@ fn render(s: &mut Session, p: &Value, id: &'static str, replace: bool) -> Result
     Ok(result)
 }
 
+/// Renders `pattern` to the project's `recordings` folder (confined to write roots) and places it
+/// as an audio clip, optionally replacing existing pattern clips.
 fn render_pattern(s: &mut Session, p: &Value, id: &'static str, replace: bool, master_fx: bool) -> Result<Value> {
     let pattern = index(p, "pattern", s.pattern)?;
     // History and pattern moves carry the identity. The snapshot checks for edits.
@@ -213,8 +217,9 @@ fn render_pattern(s: &mut Session, p: &Value, id: &'static str, replace: bool, m
     let stem = safe_name(&name);
     let file = (1..10_000)
         .map(|n| dir.join(if n == 1 { format!("{stem}.wav") } else { format!("{stem} {n}.wav") }))
-        .find(|f| !f.exists())
+        .find(|f| std::fs::symlink_metadata(f).is_err())
         .ok_or_else(|| Error::Io(format!("{}: no free file name", dir.display())))?;
+    s.check_write(&file)?;
     let path = file.to_str().ok_or_else(|| Error::Io(format!("{}: the path is not valid Unicode", file.display())))?.to_string();
     let wav = encode_wav(&audio, WavFormat::Pcm24);
     s.add_sample(&path, audio);
@@ -253,7 +258,15 @@ fn render_pattern(s: &mut Session, p: &Value, id: &'static str, replace: bool, m
         }
     }
     // Written last: a render that is turned away leaves no file behind.
-    std::fs::write(&file, wav).map_err(|e| io(&file, e))?;
+    {
+        use std::io::Write;
+        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&file).map_err(|e| io(&file, e))?;
+        if let Err(e) = out.write_all(&wav).and_then(|()| out.flush()) {
+            drop(out);
+            let _ = std::fs::remove_file(&file);
+            return Err(io(&file, e));
+        }
+    }
     Ok(json!({"path": path, "channel": placed["channel"], "replaced": replaced}))
 }
 
@@ -538,21 +551,49 @@ fn render_tracks(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Copies every sample the project uses into `path`, for handing the project to someone else
-/// by hand. Two different files with one name get a number.
+/// by hand. Two different files with one name get a number. Refuses sources outside the read roots
+/// and never writes through symlinks.
 fn export_data(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = PathBuf::from(crate::commands::path_of(p)?);
+    s.check_write(&dir)?;
     std::fs::create_dir_all(&dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
     let (mut copied, mut missing_files) = (Vec::new(), Vec::new());
     let mut sources: Vec<&str> = s.project.plugins().flat_map(|plugin| plugin.files()).map(String::as_str).collect();
     sources.sort_unstable();
     sources.dedup();
     for source in sources {
+        let Ok(src_path) = s.check_read(Path::new(source)) else {
+            missing_files.push(source.to_string());
+            continue;
+        };
+        if !src_path.is_file() {
+            missing_files.push(source.to_string());
+            continue;
+        }
         let name = Path::new(source).file_name().and_then(|n| n.to_str()).unwrap_or("sample.wav");
-        let target = (1..1000).map(|n| if n == 1 { dir.join(name) } else { dir.join(format!("{n}_{name}")) }).find(|t| !t.exists());
-        // (Only a file is copied: a device of that name would never end.)
-        match target.filter(|_| Path::new(source).is_file()).map(|t| std::fs::copy(source, &t).map(|_| t)) {
-            Some(Ok(t)) => copied.push(t.to_string_lossy().into_owned()),
-            _ => missing_files.push(source.to_string()),
+        let target = (1..1000).map(|n| if n == 1 { dir.join(name) } else { dir.join(format!("{n}_{name}")) }).find(|t| std::fs::symlink_metadata(t).is_err());
+        let Some(t) = target else {
+            missing_files.push(source.to_string());
+            continue;
+        };
+        if s.check_write(&t).is_err() {
+            missing_files.push(source.to_string());
+            continue;
+        }
+        // Copy via create_new so a link planted at the chosen name can never be followed.
+        let result = (|| -> std::io::Result<()> {
+            let mut reader = std::fs::File::open(&src_path)?;
+            let mut writer = std::fs::OpenOptions::new().write(true).create_new(true).open(&t)?;
+            if let Err(e) = std::io::copy(&mut reader, &mut writer) {
+                drop(writer);
+                let _ = std::fs::remove_file(&t);
+                return Err(e);
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => copied.push(t.to_string_lossy().into_owned()),
+            Err(_) => missing_files.push(source.to_string()),
         }
     }
     Ok(json!({"copied": copied, "missing": missing_files}))

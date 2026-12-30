@@ -2,7 +2,8 @@
 //! demand, the files they marked as favourites, and audio and MIDI files auditioned straight to the
 //! output (never through the mix).
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::path::{Path, PathBuf};
 
 use loopcraft_project::PluginKind;
@@ -264,11 +265,41 @@ fn list(_: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Up to `limit` files under the added folders whose name contains `query` (lower case), nearest
-/// the top first, and whether the walk stopped before it had seen everything.
-fn find_files(query: &str, limit: usize) -> (Vec<Value>, bool) {
-    let mut queue: VecDeque<(PathBuf, usize)> = folders().into_iter().map(|f| (PathBuf::from(f), 0)).collect();
+/// the top first, and whether the walk stopped before it had seen everything. When `read_roots` is
+/// supplied, folders and entries outside those roots are skipped without being listed.
+fn find_files(query: &str, limit: usize, read_roots: Option<&craft_mcp::roots::Roots>) -> (Vec<Value>, bool) {
+    let allowed = |path: &Path| read_roots.is_none_or(|roots| roots.check(path, craft_mcp::roots::Access::Read).is_ok());
+    // Min-heap ordered by (depth, order) so nearest-first order holds even when a library folder
+    // contributes nested read roots at different depths.
+    let mut queue: BinaryHeap<Reverse<(usize, usize, PathBuf)>> = BinaryHeap::new();
+    let mut next_order = 0usize;
+    let mut push = |queue: &mut BinaryHeap<Reverse<(usize, usize, PathBuf)>>, depth: usize, dir: PathBuf| {
+        queue.push(Reverse((depth, next_order, dir)));
+        next_order += 1;
+    };
+    for dir in folders().into_iter().map(PathBuf::from) {
+        if allowed(&dir) {
+            push(&mut queue, 0, dir);
+        } else if let Some(roots) = read_roots
+            && let Ok(canon_dir) = std::fs::canonicalize(&dir)
+        {
+            // When a configured library folder contains a read root, start from that root so
+            // permitted subfolders remain searchable without listing anything outside the roots.
+            for root in roots.read() {
+                if let Ok(rel) = root.strip_prefix(&canon_dir) {
+                    let depth = rel.components().count();
+                    if depth <= MAX_DEPTH {
+                        push(&mut queue, depth, root.clone());
+                    }
+                }
+            }
+        }
+    }
     let (mut found, mut budget, mut seen) = (Vec::new(), MAX_WALK, HashSet::new());
-    while let Some((dir, depth)) = queue.pop_front() {
+    while let Some(Reverse((depth, _, dir))) = queue.pop() {
+        if !allowed(&dir) {
+            continue;
+        }
         // A folder added twice, inside another added one or reached again by a link is read once.
         if !seen.insert(std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone())) {
             continue;
@@ -280,8 +311,12 @@ fn find_files(query: &str, limit: usize) -> (Vec<Value>, bool) {
                 return (found, true);
             }
             budget -= 1;
+            let entry_path = entry.path();
+            if !allowed(&entry_path) {
+                continue;
+            }
             match usable(&entry) {
-                Some((true, ..)) if depth < MAX_DEPTH => queue.push_back((entry.path(), depth + 1)),
+                Some((true, ..)) if depth < MAX_DEPTH => push(&mut queue, depth + 1, entry_path),
                 Some(file) if !file.0 && file.1.to_lowercase().contains(query) => found.push(describe(file)),
                 _ => {}
             }
@@ -311,7 +346,7 @@ fn search(s: &mut Session, p: &Value) -> Result<Value> {
             )
             .chain(presets::FACTORY.iter().filter(|pr| hit(pr.name)).map(|pr| named(pr.name, "preset", "plugin", json!(pr.kind.id()))))
             .collect();
-    let (files, cut) = find_files(&query, limit.saturating_sub(matches.len()));
+    let (files, cut) = find_files(&query, limit.saturating_sub(matches.len()), s.read_roots.as_ref());
     let truncated = cut || matches.len() > limit;
     matches.extend(files);
     matches.truncate(limit);

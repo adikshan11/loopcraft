@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use craft_mcp::roots::Roots;
+use craft_mcp::roots::{Access, Roots};
 use loopcraft_audio::{PlayMode, Renderer, SampleBank};
 pub use loopcraft_audio::{SPECTRUM_BINS, Snapshot};
 use loopcraft_dsp::{AudioBuffer, SoundFont};
@@ -431,8 +431,12 @@ pub struct Session {
     /// Checked at dispatch so that a script cannot bypass its caller's restrictions.
     command_guard: Option<Box<dyn Fn(&str, &Value) -> Result<()> + Send + Sync>>,
     /// The folders an agent may read from, for the files a command finds by a name (a preset and
-    /// what it plays) instead of being given: they are checked where they are opened.
+    /// what it plays) or reads from a project instead of being given: they are checked where they
+    /// are opened.
     pub(crate) read_roots: Option<Roots>,
+    /// The folders an agent may write to, for project-relative writes, package unpacking, exports
+    /// and batch output: they are checked where the target is created or written.
+    pub(crate) write_roots: Option<Roots>,
     pub project: Arc<Project>,
     /// Earlier states, oldest first, each with the label of the command that left it and whether
     /// that step put playlist tracks elsewhere: an undo or redo of such a step disarms the armed
@@ -545,6 +549,7 @@ impl Default for Session {
 }
 
 impl Session {
+    /// Creates a new unconfined session around `project` with a fresh renderer and sample bank.
     pub fn new(mut project: Project) -> Self {
         autoedit::restore_placement_modes(&mut project);
         let project = adopted(project);
@@ -553,6 +558,7 @@ impl Session {
         let mut s = Session {
             command_guard: None,
             read_roots: None,
+            write_roots: None,
             renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
             project,
             pattern_ids: Arc::default(),
@@ -729,6 +735,10 @@ impl Session {
             let font = plugin.kind == PluginKind::SoundFont;
             // (A file that several pads or channels play is read, and reported, once.)
             if if font { self.bank.fonts.contains_key(path) } else { self.bank.contains_key(path) } || !tried.insert((path, font)) {
+                continue;
+            }
+            if let Err(e) = self.check_read(std::path::Path::new(path)) {
+                problems.push(format!("{path}: {e}"));
                 continue;
             }
             let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
@@ -976,10 +986,35 @@ impl Session {
         self
     }
 
-    /// Holds the files a named preset reads to `roots`.
+    /// Holds the files a named preset or project reads to `roots`.
     pub fn with_read_roots(mut self, roots: Roots) -> Self {
         self.read_roots = Some(roots);
         self
+    }
+
+    /// Holds files created or modified by engine handlers (renders, recordings, unpacks, exports,
+    /// batch output) to `roots`.
+    pub fn with_write_roots(mut self, roots: Roots) -> Self {
+        self.write_roots = Some(roots);
+        self
+    }
+
+    /// Checks `path` against `roots` for `access` when confined; returns `path` as-is otherwise.
+    pub(crate) fn check_root(roots: Option<&Roots>, path: &std::path::Path, access: Access) -> Result<std::path::PathBuf> {
+        match roots {
+            Some(roots) => roots.check(path, access).map_err(|e| Error::BadParam(e.to_string())),
+            None => Ok(path.to_path_buf()),
+        }
+    }
+
+    /// Checks `path` against the session's read roots when confined.
+    pub(crate) fn check_read(&self, path: &std::path::Path) -> Result<std::path::PathBuf> {
+        Self::check_root(self.read_roots.as_ref(), path, Access::Read)
+    }
+
+    /// Checks `path` against the session's write roots when confined.
+    pub(crate) fn check_write(&self, path: &std::path::Path) -> Result<std::path::PathBuf> {
+        Self::check_root(self.write_roots.as_ref(), path, Access::Write)
     }
 
     /// Runs a command by id. A failed command leaves the project untouched. Pass `"drag": "<key>"`
@@ -1131,16 +1166,17 @@ impl Session {
     }
 
     /// The engine half of the control protocol (`engine.execute`, `engine.executeWithin`,
-    /// `engine.commands`, `engine.inspect`), shared by the running app and the headless MCP server. `None` when
-    /// `method` isn't an engine method.
+    /// `engine.executeConfined`, `engine.commands`, `engine.inspect`), shared by the running app
+    /// and the headless MCP server. `None` when `method` isn't an engine method.
     pub fn control(&mut self, method: &str, p: &Value) -> Option<std::result::Result<Value, String>> {
         // A host with no frames of its own (the headless MCP server) carries its jobs on here.
         self.poll_jobs();
         Some(match method {
             "engine.execute" => self.execute_request(p),
-            // The bridge's `engine.execute` for a command that names a preset, which this process
-            // looks up and reads: an app that does not know the method refuses, rather than reads unchecked.
-            "engine.executeWithin" => self.execute_within(p),
+            // Legacy read-only confinement method kept for older bridge clients.
+            "engine.executeWithin" => self.execute_within(p, false),
+            // Requires both read_roots and write_roots so an older app refuses rather than ignoring writes.
+            "engine.executeConfined" => self.execute_within(p, true),
             "engine.commands" => Ok(COMMANDS
                 .iter()
                 .map(|c| json!({"id": c.id, "label": c.label, "menu": c.menu, "shortcut": prefs::shortcut_of(c.id), "scope": c.scope, "params": c.params}))
@@ -1155,17 +1191,38 @@ impl Session {
         self.execute(command, p.get("params").unwrap_or(&json!({}))).map_err(|e| e.to_string())
     }
 
-    /// [`Session::execute_request`] with the request's `read_roots` in force while it runs.
-    fn execute_within(&mut self, p: &Value) -> std::result::Result<Value, String> {
+    /// [`Session::execute_request`] with the request's `read_roots` (and `write_roots`, required
+    /// when `require_write` is true) in force while it runs.
+    fn execute_within(&mut self, p: &Value, require_write: bool) -> std::result::Result<Value, String> {
         let folders = p.get("read_roots").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
         let folders: Vec<std::path::PathBuf> = folders.map(Into::into).collect();
         if folders.is_empty() {
             return Err("'read_roots' is required".into());
         }
-        let roots = Roots::new(&folders, &[]).map_err(|e| e.to_string())?;
-        let own = self.read_roots.replace(roots);
+        let read_roots = Roots::new(&folders, &[]).map_err(|e| e.to_string())?;
+        let next_write = match p.get("write_roots") {
+            None | Some(Value::Null) if require_write => return Err("'write_roots' is required".into()),
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let list = value.as_array().ok_or("'write_roots' must be an array of paths")?;
+                let mut paths = Vec::with_capacity(list.len());
+                for item in list {
+                    let s = item.as_str().ok_or("'write_roots' entries must be strings")?;
+                    paths.push(std::path::PathBuf::from(s));
+                }
+                if paths.is_empty() {
+                    return Err("'write_roots' must not be empty".into());
+                }
+                Some(Roots::new(&[], &paths).map_err(|e| e.to_string())?)
+            }
+        };
+        let own_read = self.read_roots.replace(read_roots);
+        let own_write = if let Some(write_roots) = next_write { Some(self.write_roots.replace(write_roots)) } else { None };
         let reply = self.execute_request(p);
-        self.read_roots = own;
+        self.read_roots = own_read;
+        if let Some(prev) = own_write {
+            self.write_roots = prev;
+        }
         reply
     }
 

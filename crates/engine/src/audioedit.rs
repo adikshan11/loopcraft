@@ -1129,12 +1129,16 @@ fn batch_edits(s: &Session, p: &Value) -> Result<Vec<Edit>> {
     Ok(edits)
 }
 
+/// Batch-processes audio files in `folder` into `out`, enforcing read and write roots on both
+/// directories and every input/output file processed.
 fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let dialog = s.view.audio_editor.batch.clone();
     let folder = text(p, "folder").map(str::to_string).or_else(|| dialog.as_ref().map(|b| b.folder.clone())).filter(|f| !f.is_empty());
     let folder = folder.ok_or_else(|| Error::BadParam("'folder' is required".into()))?;
     let out =
         text(p, "out").map(str::to_string).or_else(|| dialog.as_ref().map(|b| b.out.clone())).filter(|o| !o.is_empty()).unwrap_or_else(|| processed(&folder));
+    s.check_read(Path::new(&folder))?;
+    s.check_write(Path::new(&out))?;
     let edits = batch_edits(s, p)?;
     let io = |e: std::io::Error| Error::Io(format!("{folder}: {e}"));
     let same = |a: &str, b: &str| std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b);
@@ -1152,7 +1156,8 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let label = format!("Process {}", Path::new(&folder).file_name().and_then(|n| n.to_str()).unwrap_or("folder"));
     let count = files.len();
-    let out = jobs::run(s, p, label, None, |_| Ok(BatchJob::new(files, PathBuf::from(out), edits)))?;
+    let (read_roots, write_roots) = (s.read_roots.clone(), s.write_roots.clone());
+    let out = jobs::run(s, p, label, None, |_| Ok(BatchJob::new(files, PathBuf::from(out), edits).with_roots(read_roots, write_roots)))?;
     s.view.audio_editor.batch = None;
     let mut value = out.value;
     value["count"] = json!(count);

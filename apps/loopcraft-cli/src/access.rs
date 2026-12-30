@@ -4,14 +4,29 @@ use loopcraft_automation::Backend;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+/// Parameter names treated as filesystem paths when checking commands against automation roots.
+const FILE_KEYS: &[&str] =
+    &["path", "sample", "soundfont", "folder", "out", "file", "dir", "output", "backup_folder", "plugin_folders", "add", "recent_projects"];
+
+/// Wraps a control backend so every request is checked and normalized against automation roots.
 pub(crate) struct Scoped {
     pub(crate) backend: Box<dyn Backend>,
     pub(crate) roots: Roots,
     /// The read roots as they were given, made absolute: a path may name one through a link.
     pub(crate) read: Vec<PathBuf>,
+    /// The write roots as they were given, made absolute: forwarded to the app with engine calls.
+    pub(crate) write: Vec<PathBuf>,
+}
+
+/// Converts a list of absolute root directories into JSON strings, rejecting non-Unicode entries.
+fn root_strings(roots: &[PathBuf], kind: &str) -> Result<Value, String> {
+    let list: Option<Vec<&str>> = roots.iter().map(|root| root.to_str()).collect();
+    list.map(|items| json!(items)).ok_or_else(|| format!("A {kind} root that is not valid Unicode cannot be sent to the running app."))
 }
 
 impl Backend for Scoped {
+    /// Checks `request` against automation roots, normalizes relative paths, and forwards engine
+    /// calls through `engine.executeWithin` with both read and write roots.
     fn call(&mut self, method: &str, request: &Value) -> Result<Value, String> {
         let (id, params) = match method {
             "engine.execute" => (request["command"].as_str().unwrap_or_default(), &request["params"]),
@@ -20,25 +35,88 @@ impl Backend for Scoped {
         if id == "script.run" {
             return Err("Use the headless server for scripts. The running app cannot check each nested command against the bridge's file grants.".into());
         }
-        check(&self.roots, id, params)?;
-        // A preset is named, not given as a path, and the running app looks it up in a data folder of
-        // its own: the app holds the files it reads to the read roots, which go with the request.
-        if method == "engine.execute" && (id == "preset.apply" || params["preset"].is_string()) {
-            let roots: Option<Vec<&str>> = self.read.iter().map(|root| root.to_str()).collect();
+        let normalized = check_and_normalize(&self.roots, id, params)?;
+        if method == "engine.execute" {
             let mut held = request.clone();
-            held["read_roots"] = json!(roots.ok_or("A read root that is not valid Unicode cannot be sent to the running app.")?);
-            return self.backend.call("engine.executeWithin", &held);
+            held["params"] = normalized;
+            held["read_roots"] = root_strings(&self.read, "read")?;
+            held["write_roots"] = root_strings(&self.write, "write")?;
+            return self.backend.call("engine.executeConfined", &held);
         }
-        self.backend.call(method, request)
+        self.backend.call(method, &normalized)
     }
 }
 
+/// Checks `params` for command `id` against `roots` without modifying them.
 pub(crate) fn check(roots: &Roots, id: &str, params: &Value) -> Result<(), String> {
-    let write =
-        id.starts_with("file.export") || matches!(id, "file.save" | "file.saveAs" | "ui.screenshot" | "preset.save" | "channel.saveState" | "mixer.saveState");
-    if matches!(id, "file.save" | "file.saveAs") && !params["path"].is_string() {
-        return Err("An agent must specify a destination inside its write root.".into());
+    check_and_normalize(roots, id, params).map(|_| ())
+}
+
+/// Checks a path string against `roots` for `access` and returns its resolved Unicode form.
+fn check_path_str(roots: &Roots, raw: &str, access: Access) -> Result<String, String> {
+    let resolved = roots.check(Path::new(raw), access).map_err(|e| e.to_string())?;
+    resolved.to_str().map(str::to_string).ok_or_else(|| format!("{} is not valid Unicode", resolved.display()))
+}
+
+/// Checks a write path, and when it has no extension, also checks it with `added_ext` appended.
+fn check_write_with_ext(roots: &Roots, raw: &str, added_ext: Option<&str>) -> Result<String, String> {
+    let resolved = check_path_str(roots, raw, Access::Write)?;
+    if let Some(ext) = added_ext
+        && Path::new(raw).extension().is_none()
+    {
+        return check_path_str(roots, &format!("{raw}.{ext}"), Access::Write);
     }
+    Ok(resolved)
+}
+
+/// Returns the extension an engine command appends when a write path omits one.
+fn added_extension(id: &str) -> Option<&'static str> {
+    match id {
+        "file.save" | "file.saveAs" => Some(loopcraft_engine::PROJECT_EXTENSION),
+        "channel.saveState" => Some(loopcraft_engine::CHANNEL_STATE_EXTENSION),
+        "mixer.saveState" => Some(loopcraft_engine::MIXER_STATE_EXTENSION),
+        "file.exportZip" => Some("zip"),
+        _ => None,
+    }
+}
+
+/// Finds the first key in `FILE_KEYS` anywhere in `value`, skipping authorized top-level keys.
+fn unexpected_file_key(value: &Value, allowed_top: &[&str], top_level: bool) -> Option<&'static str> {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if let Some(&file_key) = FILE_KEYS.iter().find(|&&fk| fk == k.as_str())
+                    && !(top_level && allowed_top.contains(&file_key))
+                {
+                    return Some(file_key);
+                }
+                if let Some(found) = unexpected_file_key(v, allowed_top, false) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items.iter().find_map(|item| unexpected_file_key(item, allowed_top, false)),
+        _ => None,
+    }
+}
+
+/// Returns the expected top-level path key and access mode for standard single-path commands.
+fn standard_path_access(id: &str) -> Option<(&'static str, Access)> {
+    match id {
+        "file.export" | "file.exportFlac" | "file.exportMp3" | "file.exportOgg" | "file.exportStems" | "file.exportMidi" | "file.exportData"
+        | "file.exportZip" | "channel.saveState" | "mixer.saveState" => Some(("path", Access::Write)),
+        "file.open" | "file.openZip" | "file.midiInfo" | "file.importSample" | "record.import" | "channel.sample" | "channel.loadState" | "mixer.loadState"
+        | "pads.load" | "pads.fromFolder" | "browser.addFolder" | "browser.list" | "browser.preview" | "browser.favorite" | "plugin.addFolder"
+        | "script.run" | "script.check" => Some(("path", Access::Read)),
+        "channel.add" => Some(("sample", Access::Read)),
+        _ => None,
+    }
+}
+
+/// Checks `params` for command `id` against `roots` and returns a copy with every checked path
+/// replaced by the resolved absolute path.
+pub(crate) fn check_and_normalize(roots: &Roots, id: &str, params: &Value) -> Result<Value, String> {
     if matches!(
         id,
         "file.saveNewVersion"
@@ -46,29 +124,155 @@ pub(crate) fn check(roots: &Roots, id: &str, params: &Value) -> Result<(), Strin
             | "file.saveAsTemplate"
             | "file.recover"
             | "file.backups"
-            | "browser.search"
+            | "file.restoreBackup"
             | "preset.save"
             | "script.save"
             | "script.list"
-    ) || (id.starts_with("script.") && params["name"].is_string())
+    ) || (id.starts_with("script.") && params.get("name").is_some_and(|v| !v.is_null()))
     {
         return Err(format!("{id} uses implicit paths outside the agent's file grants"));
     }
-    if id == "audio.batch" && !(params["folder"].is_string() && params["out"].is_string()) {
-        return Err("Specify both the input folder and the output folder for a batch.".into());
+
+    // These commands only match stored strings and never open the parameter as a filesystem path.
+    if matches!(id, "browser.removeFolder" | "plugin.addInstalled") {
+        return Ok(params.clone());
     }
-    for (key, access) in [
-        ("path", if write { Access::Write } else { Access::Read }),
-        ("soundfont", Access::Read),
-        ("sample", Access::Read),
-        ("folder", Access::Read),
-        ("out", Access::Write),
-    ] {
-        if let Some(path) = params[key].as_str() {
-            roots.check(Path::new(path), access).map_err(|e| e.to_string())?;
+
+    let mut out = params.clone();
+    let allowed_top: &[&str] = match id {
+        "file.save" | "file.saveAs" => {
+            let Some(raw) = params.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                return Err("An agent must specify a destination inside its write root.".into());
+            };
+            let checked = check_write_with_ext(roots, raw, added_extension(id))?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("path".into(), json!(checked));
+            }
+            &["path"]
         }
+        "ui.screenshot" => {
+            if let Some(val) = params.get("path").filter(|v| !v.is_null()) {
+                let raw = val.as_str().ok_or("'path' must be a string")?;
+                let checked = check_path_str(roots, raw, Access::Write)?;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("path".into(), json!(checked));
+                }
+            }
+            &["path"]
+        }
+        "audio.batch" => {
+            let (Some(folder), Some(dest)) =
+                (params.get("folder").and_then(Value::as_str).filter(|s| !s.is_empty()), params.get("out").and_then(Value::as_str).filter(|s| !s.is_empty()))
+            else {
+                return Err("Specify both the input folder and the output folder for a batch.".into());
+            };
+            let checked_folder = check_path_str(roots, folder, Access::Read)?;
+            let checked_out = check_path_str(roots, dest, Access::Write)?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("folder".into(), json!(checked_folder));
+                obj.insert("out".into(), json!(checked_out));
+            }
+            &["folder", "out"]
+        }
+        "mixer.effect" => {
+            if let Some(val) = params.get("sample").filter(|v| !v.is_null()) {
+                let raw = val.as_str().ok_or("'sample' must be a string")?;
+                if !raw.is_empty() {
+                    let checked = check_path_str(roots, raw, Access::Read)?;
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("sample".into(), json!(checked));
+                    }
+                }
+            }
+            &["sample"]
+        }
+        "file.importMidi" | "view.midiImport" => {
+            if let Some(val) = params.get("path").filter(|v| !v.is_null()) {
+                let raw = val.as_str().ok_or("'path' must be a string")?;
+                let checked = check_path_str(roots, raw, Access::Read)?;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("path".into(), json!(checked));
+                }
+            }
+            if let Some(val) = params.get("soundfont").filter(|v| !v.is_null()) {
+                let raw = val.as_str().ok_or("'soundfont' must be a string")?;
+                if !raw.is_empty() {
+                    let checked = check_path_str(roots, raw, Access::Read)?;
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("soundfont".into(), json!(checked));
+                    }
+                }
+            }
+            &["path", "soundfont"]
+        }
+        "options.set" => {
+            if params.get("recent_projects").is_some() {
+                return Err("options.set cannot modify recent_projects under automation roots".into());
+            }
+            if let Some(val) = params.get("backup_folder").filter(|v| !v.is_null()) {
+                let raw = val.as_str().ok_or("'backup_folder' must be a string")?;
+                if !raw.is_empty() {
+                    let checked = check_path_str(roots, raw, Access::Write)?;
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("backup_folder".into(), json!(checked));
+                    }
+                }
+            }
+            if let Some(val) = params.get("plugin_folders").filter(|v| !v.is_null()) {
+                let list = val.as_array().ok_or("'plugin_folders' must be an array of folder paths")?;
+                let mut checked_list = Vec::with_capacity(list.len());
+                for item in list {
+                    let raw = item.as_str().ok_or("'plugin_folders' entries must be strings")?;
+                    if raw.is_empty() {
+                        checked_list.push(json!(""));
+                    } else {
+                        checked_list.push(json!(check_path_str(roots, raw, Access::Read)?));
+                    }
+                }
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("plugin_folders".into(), Value::Array(checked_list));
+                }
+            }
+            &["backup_folder", "plugin_folders"]
+        }
+        "plugin.folders" => {
+            if let Some(val) = params.get("add").filter(|v| !v.is_null()) {
+                let raw = val.as_str().ok_or("'add' must be a string")?.trim();
+                if !raw.is_empty() {
+                    let checked = check_path_str(roots, raw, Access::Read)?;
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("add".into(), json!(checked));
+                    }
+                }
+            }
+            &["add"]
+        }
+        _ => match standard_path_access(id) {
+            Some((key, access)) => {
+                if let Some(val) = params.get(key).filter(|v| !v.is_null()) {
+                    let raw = val.as_str().ok_or_else(|| format!("'{key}' must be a string"))?;
+                    let checked = match access {
+                        Access::Write => check_write_with_ext(roots, raw, added_extension(id))?,
+                        Access::Read => check_path_str(roots, raw, Access::Read)?,
+                    };
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert(key.into(), json!(checked));
+                    }
+                }
+                match key {
+                    "path" => &["path"],
+                    "sample" => &["sample"],
+                    _ => &[],
+                }
+            }
+            None => &[],
+        },
+    };
+
+    if let Some(file_key) = unexpected_file_key(params, allowed_top, true) {
+        return Err(format!("{id} names a file parameter '{file_key}' that is not allowed under automation roots"));
     }
-    Ok(())
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -77,16 +281,8 @@ mod tests {
     use loopcraft_automation::Headless;
     use loopcraft_engine::Session;
 
-    #[test]
-    fn a_preset_is_held_to_the_read_roots() {
-        loopcraft_engine::scope::isolate();
-        let dir = std::env::temp_dir().join(format!("loopcraft-cli-{}-preset-grants", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let (read, other) = (dir.join("read"), dir.join("other"));
-        std::fs::create_dir_all(&read).unwrap();
-        std::fs::create_dir_all(&other).unwrap();
-        loopcraft_engine::autosave::set_data_dir(read.join("data"));
-        // A short silent 16-bit mono WAV, for the sample editor to work on.
+    /// Generates a minimal silent 16-bit mono WAV fixture for sample tests.
+    fn tiny_wav() -> Vec<u8> {
         let mut wav = b"RIFF".to_vec();
         wav.extend(236u32.to_le_bytes());
         wav.extend(b"WAVEfmt ");
@@ -96,6 +292,45 @@ mod tests {
         wav.extend(b"data");
         wav.extend(200u32.to_le_bytes());
         wav.resize(244, 0);
+        wav
+    }
+
+    /// Creates isolated `read`, `write` and `other` temp directories with `Roots`.
+    fn temp_roots(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, Roots) {
+        let dir = std::env::temp_dir().join(format!("loopcraft-cli-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (read, write, other) = (dir.join("read"), dir.join("write"), dir.join("other"));
+        for d in [&read, &write, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let roots = Roots::required(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap();
+        (dir, read, write, other, roots)
+    }
+
+    /// Verifies that a recording backend captures normalized requests sent through `Scoped`.
+    struct RecordingBackend {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+    }
+
+    impl Backend for RecordingBackend {
+        /// Records the forwarded method and params and returns an empty JSON object.
+        fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+            self.calls.lock().unwrap().push((method.to_string(), params.clone()));
+            Ok(json!({}))
+        }
+    }
+
+    /// Verifies that named presets are held to the read roots in both bridged and headless modes.
+    #[test]
+    fn a_preset_is_held_to_the_read_roots() {
+        loopcraft_engine::scope::isolate();
+        let dir = std::env::temp_dir().join(format!("loopcraft-cli-{}-preset-grants", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (read, other) = (dir.join("read"), dir.join("other"));
+        std::fs::create_dir_all(&read).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        loopcraft_engine::autosave::set_data_dir(read.join("data"));
+        let wav = tiny_wav();
         std::fs::write(read.join("a.wav"), &wav).unwrap();
         let mut session = Session::default();
         for (name, sample) in [("Near", read.join("a.wav")), ("Far", other.join("a.wav")), ("Shared", other.join("a.wav"))] {
@@ -111,7 +346,7 @@ mod tests {
         let bridge = |folder: &PathBuf| {
             let mut app = Session::default();
             app.execute("channel.add", &json!({"kind": "sampler", "sample": read.join("a.wav")})).unwrap();
-            Scoped { backend: Box::new(Headless(app)), roots: grants(folder), read: vec![folder.clone()] }
+            Scoped { backend: Box::new(Headless(app)), roots: grants(folder), read: vec![folder.clone()], write: vec![folder.clone()] }
         };
         let run = |backend: &mut Scoped, command: &str, params: Value| backend.call("engine.execute", &json!({"command": command, "params": params}));
         let (mut near, mut elsewhere) = (bridge(&read), bridge(&other));
@@ -135,8 +370,363 @@ mod tests {
         run(&mut elsewhere, "mixer.addEffect", json!({"insert": 1, "kind": "delay", "preset": "Slapback"})).unwrap();
 
         // A headless session holds the same commands to its own grants.
-        let mut headless = Session::default().with_read_roots(grants(&other));
+        let mut headless = Session::default().with_read_roots(grants(&other)).with_write_roots(grants(&other));
         assert!(headless.execute("mixer.addEffect", &json!({"insert": 1, "kind": "reverb", "preset": "Mine"})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Verifies zip package open checks write roots only when sample extraction is needed (both
+    /// `file.openZip` and `file.open`), and `file.exportZip` checks `.zip` after appending it.
+    #[test]
+    fn zip_open_and_export_check_final_paths_and_unpack_folder() {
+        let (dir, read, write, other, roots) = temp_roots("zip-checks");
+        let zip_in_read = read.join("pack.zip");
+        // access::check allows reading zips inside read root; package::open_zip defers the write
+        // check until sample extraction is needed (tested end-to-end below).
+        assert!(check(&roots, "file.openZip", &json!({"path": zip_in_read})).is_ok());
+        assert!(check(&roots, "file.open", &json!({"path": zip_in_read})).is_ok());
+        assert!(check(&roots, "file.openZip", &json!({"path": other.join("pack.zip")})).is_err());
+        assert!(check(&roots, "file.open", &json!({"path": read.join("song.loopproj")})).is_ok());
+        // Passing the write root itself to file.exportZip would append .zip to create a sibling.
+        let sibling = check(&roots, "file.exportZip", &json!({"path": write})).unwrap_err();
+        assert!(sibling.contains("outside"), "{sibling}");
+        assert!(check(&roots, "file.exportZip", &json!({"path": write.join("bundle")})).is_ok());
+        // Passing write root itself to file.save would append .loopproj to create a sibling.
+        assert!(check(&roots, "file.save", &json!({"path": write})).is_err());
+        assert!(check(&roots, "channel.saveState", &json!({"path": write})).is_err());
+        assert!(check(&roots, "mixer.saveState", &json!({"path": write})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Verifies `options.set` (`backup_folder`, `plugin_folders`, `recent_projects`), `plugin.folders`,
+    /// `file.restoreBackup` and `audio.batch` empty/missing folders are confined.
+    #[test]
+    fn settings_batch_and_backup_commands_are_confined() {
+        let (dir, read, write, other, roots) = temp_roots("settings-batch");
+        assert!(check(&roots, "options.set", &json!({"recent_projects": [other.join("x.loopproj")]})).is_err());
+        assert!(check(&roots, "options.set", &json!({"backup_folder": other})).is_err());
+        assert!(check(&roots, "options.set", &json!({"backup_folder": ""})).is_ok());
+        assert!(check(&roots, "options.set", &json!({"backup_folder": write})).is_ok());
+        assert!(check(&roots, "options.set", &json!({"plugin_folders": [other]})).is_err());
+        assert!(check(&roots, "options.set", &json!({"plugin_folders": [read]})).is_ok());
+        assert!(check(&roots, "plugin.folders", &json!({"add": other})).is_err());
+        assert!(check(&roots, "plugin.folders", &json!({"add": read})).is_ok());
+        assert!(check(&roots, "plugin.folders", &json!({"remove": other})).is_ok());
+        assert!(check(&roots, "file.restoreBackup", &json!({"name": "x 2026-01-01 00-00-00.loopproj"})).is_err());
+        assert!(check(&roots, "script.check", &json!({"name": "macro"})).is_err());
+        assert!(check(&roots, "script.stop", &json!({"name": "macro"})).is_err());
+        // audio.batch requires non-empty folder and out.
+        for bad in [
+            json!({}),
+            json!({"folder": read}),
+            json!({"folder": read, "out": ""}),
+            json!({"folder": "", "out": write}),
+            json!({"folder": read, "out": read}),
+            json!({"folder": other, "out": write}),
+        ] {
+            assert!(check(&roots, "audio.batch", &bad).is_err(), "{bad}");
+        }
+        assert!(check(&roots, "audio.batch", &json!({"folder": read, "out": write})).is_ok());
+        // browser.search is allowed because engine filters entries to read roots.
+        assert!(check(&roots, "browser.search", &json!({"query": "kick"})).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Verifies supported file commands stay allowed under valid roots, including empty impulse
+    /// clear, `browser.removeFolder`, and `plugin.addInstalled` structured selectors.
+    #[test]
+    fn supported_commands_remain_allowed_and_unknown_file_keys_fail_closed() {
+        let (dir, read, write, other, roots) = temp_roots("supported");
+        let wav = read.join("kick.wav");
+        let mid = read.join("song.mid");
+        let sf2 = read.join("bank.sf2");
+        assert!(check(&roots, "browser.removeFolder", &json!({"path": other})).is_ok());
+        assert!(check(&roots, "plugin.addInstalled", &json!({"plugin": {"format": "clap", "path": other.join("p.clap"), "id": "x"}})).is_ok());
+        assert!(check(&roots, "mixer.effect", &json!({"insert": 1, "slot": 0, "sample": ""})).is_ok());
+        assert!(check(&roots, "mixer.effect", &json!({"insert": 1, "slot": 0, "sample": wav})).is_ok());
+        assert!(check(&roots, "mixer.effect", &json!({"insert": 1, "slot": 0, "sample": other.join("ir.wav")})).is_err());
+        assert!(check(&roots, "record.import", &json!({"path": wav})).is_ok());
+        assert!(check(&roots, "record.import", &json!({"path": other.join("take.wav")})).is_err());
+        assert!(check(&roots, "view.midiImport", &json!({"path": mid, "soundfont": ""})).is_ok());
+        assert!(check(&roots, "view.midiImport", &json!({"path": mid, "soundfont": sf2})).is_ok());
+        assert!(check(&roots, "view.midiImport", &json!({"path": mid, "soundfont": other.join("bad.sf2")})).is_err());
+        assert!(check(&roots, "browser.favorite", &json!({"path": wav})).is_ok());
+        assert!(check(&roots, "browser.favorite", &json!({"path": other.join("x.wav")})).is_err());
+        assert!(check(&roots, "browser.favorite", &json!({"item": "browser.plugin.reverb"})).is_ok());
+        // Unknown command with top-level or nested file key fails closed.
+        assert!(check(&roots, "future.command", &json!({"path": write.join("x")})).is_err());
+        assert!(check(&roots, "transport.play", &json!({"nested": {"output": write.join("x")}})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Verifies that `Scoped` normalizes relative paths to absolute and forwards both `read_roots`
+    /// and `write_roots` via `engine.executeWithin`.
+    #[test]
+    fn scoped_bridge_normalizes_relative_paths_and_forwards_both_roots() {
+        let (dir, read, write, _other, roots) = temp_roots("bridge-norm");
+        let prev = std::env::current_dir().unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut scoped =
+            Scoped { backend: Box::new(RecordingBackend { calls: captured.clone() }), roots, read: vec![read.clone()], write: vec![write.clone()] };
+        std::env::set_current_dir(&write).unwrap();
+        let shot_res = scoped.call("ui.screenshot", &json!({"path": "shot.png"}));
+        let exec_res = scoped.call("engine.execute", &json!({"command": "file.save", "params": {"path": "song"}}));
+        std::env::set_current_dir(prev).unwrap();
+        shot_res.unwrap();
+        exec_res.unwrap();
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "ui.screenshot");
+        let shot_path = Path::new(calls[0].1["path"].as_str().unwrap());
+        assert!(shot_path.is_absolute() && shot_path.ends_with("shot.png"), "{shot_path:?}");
+        assert_eq!(calls[1].0, "engine.executeConfined");
+        let save_path = Path::new(calls[1].1["params"]["path"].as_str().unwrap());
+        assert!(save_path.is_absolute() && save_path.ends_with("song.loopproj"), "{save_path:?}");
+        assert_eq!(calls[1].1["read_roots"], json!([read.to_str().unwrap()]));
+        assert_eq!(calls[1].1["write_roots"], json!([write.to_str().unwrap()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Verifies every registered engine command mentioning a file parameter key is covered by
+    /// `access::check` without falling through to the unknown-key refusal.
+    #[test]
+    fn command_table_covers_every_file_command() {
+        let (dir, read, write, _other, roots) = temp_roots("inventory");
+        let p_read = read.join("fixture.wav");
+        let p_write = write.join("fixture.wav");
+        let mut misses = Vec::new();
+        for cmd in loopcraft_engine::COMMANDS.iter() {
+            let mut top_level = String::new();
+            let mut depth = 0usize;
+            for ch in cmd.params.chars() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    _ if depth == 0 => top_level.push(ch),
+                    _ => {}
+                }
+            }
+            let tokens: std::collections::BTreeSet<&str> = top_level.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).collect();
+            let mentions_path = tokens.iter().any(|t| matches!(*t, "path" | "sample" | "soundfont" | "folder" | "out"));
+            if !mentions_path {
+                continue;
+            }
+            // Commands whose prose names "folder" or "sample" without taking a file path parameter.
+            if matches!(
+                cmd.id,
+                "audio.edit"
+                    | "audio.envelope"
+                    | "audio.marker"
+                    | "audio.markersToPads"
+                    | "audio.markersToSlicer"
+                    | "audio.preview"
+                    | "audio.revert"
+                    | "audio.commit"
+                    | "audio.op"
+                    | "audio.apply"
+            ) {
+                continue;
+            }
+            if matches!(
+                cmd.id,
+                "file.saveNewVersion"
+                    | "file.revert"
+                    | "file.saveAsTemplate"
+                    | "file.recover"
+                    | "file.backups"
+                    | "file.restoreBackup"
+                    | "preset.save"
+                    | "script.save"
+                    | "script.list"
+            ) {
+                continue;
+            }
+            let sample = match cmd.id {
+                "audio.batch" => json!({"folder": read, "out": write}),
+                "plugin.addInstalled" => json!({"plugin": {"format": "clap", "path": p_read, "id": "id"}}),
+                "mixer.effect" => json!({"sample": p_read}),
+                "channel.add" => json!({"sample": p_read}),
+                _ if matches!(standard_path_access(cmd.id), Some(("path", Access::Write))) || matches!(cmd.id, "file.save" | "file.saveAs") => {
+                    json!({"path": p_write})
+                }
+                "file.openZip" => continue, // covered separately with write-root check
+                _ => json!({"path": p_read}),
+            };
+            if let Err(e) = check(&roots, cmd.id, &sample) {
+                misses.push(format!("{} ({}): {e}", cmd.id, cmd.params));
+            }
+        }
+        assert!(misses.is_empty(), "uncovered commands:\n{}", misses.join("\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Verifies headless confinement closes `file.recent`, `file.open` on `.zip`, `file.exportZip`,
+    /// `file.exportData`, project-relative writes, `browser.search`, and `audio.batch` symlinks.
+    #[test]
+    fn headless_session_closes_indirect_reads_and_writes() {
+        loopcraft_engine::scope::isolate();
+        let (dir, read, write, other, roots) = temp_roots("headless-gaps");
+        loopcraft_engine::autosave::set_data_dir(dir.join("data"));
+        let wav = tiny_wav();
+        let in_wav = read.join("in.wav");
+        let out_wav = other.join("secret.wav");
+        std::fs::write(&in_wav, &wav).unwrap();
+        std::fs::write(&out_wav, &wav).unwrap();
+
+        // 1. file.recent refuses out-of-root stored path without touching current project.
+        let outside_proj = other.join("private.loopproj");
+        let mut setup = Session::default();
+        setup.execute("transport.tempo", &json!({"bpm": 177})).unwrap();
+        setup.execute("file.save", &json!({"path": outside_proj})).unwrap();
+        setup.execute("options.set", &json!({"recent_projects": [outside_proj]})).unwrap();
+        let mut s = Session::default().with_read_roots(roots.clone()).with_write_roots(roots.clone());
+        let before = s.project.tempo;
+        assert!(s.execute("file.recent", &json!({"index": 0})).is_err());
+        assert_eq!(s.project.tempo, before);
+
+        // 2. file.open on a .zip package in read-only root refuses unpacking into read root when it
+        // has samples, while a synth-only package (no samples to unpack) opens without write access.
+        let blank_project = serde_json::to_vec(&*Session::default().project).unwrap();
+        let synth_pkg = read.join("synth_only.zip");
+        let synth_zip = loopcraft_audiofile::zip::write(&[("project.loopproj".to_string(), blank_project)]).unwrap();
+        std::fs::write(&synth_pkg, &synth_zip).unwrap();
+        s.execute("file.open", &json!({"path": synth_pkg})).unwrap();
+        let mut with_sample = Session::default();
+        with_sample.execute("channel.add", &json!({"kind": "sampler", "sample": "samples/a.wav"})).unwrap();
+        let sample_project = serde_json::to_vec(&*with_sample.project).unwrap();
+        let zip_bytes =
+            loopcraft_audiofile::zip::write(&[("project.loopproj".to_string(), sample_project), ("samples/a.wav".to_string(), wav.clone())]).unwrap();
+        let pkg = read.join("pack.zip");
+        std::fs::write(&pkg, &zip_bytes).unwrap();
+        assert!(s.execute("file.open", &json!({"path": pkg})).is_err());
+        assert!(!read.join("pack_unpacked").exists());
+
+        // 3. file.exportZip and file.exportData do not leak out-of-root sample bytes.
+        let mut ref_setup = Session::default();
+        ref_setup.execute("channel.add", &json!({"kind": "sampler", "sample": out_wav})).unwrap();
+        let proj_path = read.join("ref.loopproj");
+        ref_setup.execute("file.save", &json!({"path": proj_path})).unwrap();
+        s.execute("file.open", &json!({"path": proj_path})).unwrap();
+        let zip_out = write.join("bundle");
+        let zipped = s.execute("file.exportZip", &json!({"path": zip_out})).unwrap();
+        assert_eq!(zipped["samples"], 0, "{zipped}");
+        assert!(zipped["warnings"].as_array().is_some_and(|w| !w.is_empty()), "{zipped}");
+        let data_out = write.join("data");
+        let exported = s.execute("file.exportData", &json!({"path": data_out})).unwrap();
+        assert_eq!(exported["copied"], json!([]));
+        assert_eq!(exported["missing"].as_array().unwrap().len(), 1);
+
+        // 4. Project-relative writes refuse writing beside a read-root project (sync and background).
+        s.execute("pattern.add", &json!({})).unwrap();
+        s.execute("channel.add", &json!({"kind": "triple-osc"})).unwrap();
+        s.execute("channel.step", &json!({"step": 0})).unwrap();
+        assert!(s.execute("pattern.render", &json!({})).is_err());
+        assert!(!read.join("recordings").exists());
+        // Verify engine.executeConfined refuses missing write_roots and retains them for background jobs.
+        let mut app = Session::default();
+        assert!(app.control("engine.executeConfined", &json!({"command": "transport.stop", "params": {}, "read_roots": [read]})).unwrap().is_err());
+        app.execute("file.open", &json!({"path": proj_path})).unwrap();
+        app.execute("pattern.add", &json!({})).unwrap();
+        app.execute("channel.add", &json!({"kind": "triple-osc"})).unwrap();
+        app.execute("channel.step", &json!({"step": 0})).unwrap();
+        let submitted = app
+            .control(
+                "engine.executeConfined",
+                &json!({
+                    "command": "pattern.render",
+                    "params": {"background": true},
+                    "read_roots": [read],
+                    "write_roots": [write],
+                }),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(submitted["job"].is_u64(), "{submitted}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !app.jobs().is_empty() && std::time::Instant::now() < deadline {
+            app.poll_jobs();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!read.join("recordings").exists(), "background render wrote into read-only root");
+        let jobs = app.control("engine.execute", &json!({"command": "job.list", "params": {}})).unwrap().unwrap();
+        let finished = jobs["finished"].as_array().unwrap();
+        assert!(finished.iter().any(|j| j["result"]["Err"].is_string()), "expected background refusal: {jobs}");
+
+        // 4b. Disjoint read/write roots allow pattern.render on a project saved in the write root.
+        let mut ws = Session::default().with_read_roots(roots.clone()).with_write_roots(roots.clone());
+        ws.execute("pattern.add", &json!({})).unwrap();
+        ws.execute("channel.add", &json!({"kind": "triple-osc"})).unwrap();
+        ws.execute("channel.step", &json!({"step": 0})).unwrap();
+        let write_proj = write.join("writable.loopproj");
+        ws.execute("file.save", &json!({"path": write_proj})).unwrap();
+        let rendered = ws.execute("pattern.render", &json!({})).unwrap();
+        assert!(rendered["path"].as_str().is_some_and(|p| Path::new(p).is_file()), "{rendered}");
+
+        // 5. browser.search returns only entries inside read roots, including when a library folder
+        // contains a read root as a subfolder.
+        let mut lib_setup = Session::default();
+        lib_setup.execute("browser.addFolder", &json!({"path": read})).unwrap();
+        lib_setup.execute("browser.addFolder", &json!({"path": other})).unwrap();
+        std::fs::write(read.join("needle_in.wav"), &wav).unwrap();
+        std::fs::write(other.join("needle_out.wav"), &wav).unwrap();
+        let found = s.execute("browser.search", &json!({"query": "needle"})).unwrap();
+        let names: Vec<_> = found["matches"].as_array().unwrap().iter().filter_map(|m| m["name"].as_str()).collect();
+        assert_eq!(names, vec!["needle_in.wav"], "{found}");
+        let nested = other.join("allowed_sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("needle_nested.wav"), &wav).unwrap();
+        let sub_roots = Roots::required(std::slice::from_ref(&nested), std::slice::from_ref(&write)).unwrap();
+        let mut sub_s = Session::default().with_read_roots(sub_roots.clone()).with_write_roots(sub_roots);
+        let nested_found = sub_s.execute("browser.search", &json!({"query": "needle"})).unwrap();
+        let nested_names: Vec<_> = nested_found["matches"].as_array().unwrap().iter().filter_map(|m| m["name"].as_str()).collect();
+        assert_eq!(nested_names, vec!["needle_nested.wav"], "{nested_found}");
+        // Verify nearest-first ordering when permitted roots lie at different depths under a library folder.
+        let deep = other.join("a").join("b");
+        let shallow = other.join("c");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(&shallow).unwrap();
+        std::fs::write(deep.join("depth_deep.wav"), &wav).unwrap();
+        std::fs::write(shallow.join("depth_shallow.wav"), &wav).unwrap();
+        let ordered_roots = Roots::required(&[deep, shallow], std::slice::from_ref(&write)).unwrap();
+        let mut ordered_s = Session::default().with_read_roots(ordered_roots.clone()).with_write_roots(ordered_roots);
+        let first = ordered_s.execute("browser.search", &json!({"query": "depth_", "limit": 1})).unwrap();
+        let first_name = first["matches"][0]["name"].as_str().unwrap();
+        assert_eq!(first_name, "depth_shallow.wav", "{first}");
+
+        // 6. audio.batch skips symlinked input files and dangling symlink outputs.
+        #[cfg(unix)]
+        {
+            let batch_in = read.join("batch_in");
+            let batch_out = write.join("batch_out");
+            std::fs::create_dir_all(&batch_in).unwrap();
+            std::fs::create_dir_all(&batch_out).unwrap();
+            std::fs::write(batch_in.join("real.wav"), &wav).unwrap();
+            std::os::unix::fs::symlink(&out_wav, batch_in.join("evil.wav")).unwrap();
+            let dangling_target = other.join("pwned.wav");
+            std::os::unix::fs::symlink(&dangling_target, batch_out.join("real.wav")).unwrap();
+            let done = s.execute("audio.batch", &json!({"folder": batch_in, "out": batch_out, "ops": ["reverse"]})).unwrap();
+            assert_eq!(done["files"].as_array().unwrap().len(), 1, "{done}");
+            assert_eq!(done["skipped"].as_array().unwrap().len(), 1, "{done}");
+            assert!(!dangling_target.exists(), "dangling symlink was written through");
+        }
+
+        // 7. file.exportData skips dangling symlink targets.
+        #[cfg(unix)]
+        {
+            let mut in_setup = Session::default();
+            in_setup.execute("channel.add", &json!({"kind": "sampler", "sample": in_wav})).unwrap();
+            let in_proj_path = read.join("in_proj.loopproj");
+            in_setup.execute("file.save", &json!({"path": in_proj_path})).unwrap();
+            s.execute("file.open", &json!({"path": in_proj_path})).unwrap();
+            let data_links = write.join("data_links");
+            std::fs::create_dir_all(&data_links).unwrap();
+            let target = other.join("overwritten.wav");
+            std::os::unix::fs::symlink(&target, data_links.join("in.wav")).unwrap();
+            let exported = s.execute("file.exportData", &json!({"path": data_links})).unwrap();
+            assert_eq!(exported["copied"].as_array().unwrap().len(), 1, "{exported}");
+            assert!(!target.exists(), "exportData wrote through dangling symlink");
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

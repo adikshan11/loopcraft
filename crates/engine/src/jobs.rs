@@ -552,6 +552,8 @@ struct Running {
     then: Option<(&'static str, Value)>,
     /// The read roots the job was started under: they hold for that command too.
     read_roots: Option<Roots>,
+    /// The write roots the job was started under: they hold for that command too.
+    write_roots: Option<Roots>,
     shared: Arc<Shared>,
     /// The job itself, where no thread has it.
     local: Option<Box<dyn Job>>,
@@ -660,8 +662,8 @@ pub(crate) fn run<J: Job + 'static>(
     let local = if thread.is_none() { take(&slot) } else { None };
     let mut params = p.clone();
     params["job"] = json!(id);
-    let (then, read_roots) = (then.map(|command| (command, params)), s.read_roots.clone());
-    s.jobs.running.push(Running { id, label: label.clone(), then, read_roots, shared, local, thread });
+    let (then, read_roots, write_roots) = (then.map(|command| (command, params)), s.read_roots.clone(), s.write_roots.clone());
+    s.jobs.running.push(Running { id, label: label.clone(), then, read_roots, write_roots, shared, local, thread });
     Ok(Output { value: json!({"job": id, "label": label}), ..Output::default() })
 }
 
@@ -700,9 +702,11 @@ impl Session {
             let result = match (result, job.then) {
                 (Ok(out), Some((command, params))) if !out.audio.is_empty() || out.recordings.is_some() => {
                     self.jobs.ready = Some((id, out));
-                    let own = std::mem::replace(&mut self.read_roots, job.read_roots);
+                    let own_read = std::mem::replace(&mut self.read_roots, job.read_roots);
+                    let own_write = std::mem::replace(&mut self.write_roots, job.write_roots);
                     let placed = self.execute(command, &params);
-                    self.read_roots = own;
+                    self.read_roots = own_read;
+                    self.write_roots = own_write;
                     self.jobs.ready = None;
                     placed
                 }

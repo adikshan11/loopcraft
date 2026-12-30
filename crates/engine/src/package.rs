@@ -470,11 +470,13 @@ fn point<'a>(samples: impl Iterator<Item = &'a mut String>, packaged: &[String],
     samples.zip(packaged).filter(|(_, was)| *was == name).for_each(|(sample, _)| *sample = target.to_owned());
 }
 
+/// Exports the project and every readable sample inside the read roots to a zip package.
 fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     let mut path = path_of(p)?.to_string();
     if Path::new(&path).extension().is_none() {
         path += ".zip";
     }
+    s.check_write(Path::new(&path))?;
     // What the plugins' own editors changed since they loaded, as Save keeps it, in a copy: the
     // open project is not edited (no undo step, no unsaved work).
     let mut project = (*s.project).clone();
@@ -487,6 +489,11 @@ fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     for sample in samplers(&mut project) {
         if let Some(name) = packed.get(sample.as_str()) {
             sample.clone_from(name);
+            continue;
+        }
+        // Refuse samples outside the read roots before touching disk or falling back to memory.
+        if let Err(e) = s.check_read(Path::new(sample.as_str())) {
+            warnings.push(format!("{sample}: {e} (left out of the package)"));
             continue;
         }
         // File names come from the user's disk: keep only what every file system and unzipper accepts.
@@ -557,8 +564,11 @@ fn read_package(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Opens a zipped loop package, unpacking its samples beside the package when the write roots allow it.
 pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     let path = path_of(p)?;
+    s.check_read(Path::new(path))?;
+    let beside = Path::new(path).parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let io = |e: &dyn std::fmt::Display| Error::Io(format!("{path}: {e}"));
     let bytes = read_package(Path::new(path), limit).map_err(|e| io(&e))?;
     let mut archive = zip::open_validated(&bytes).map_err(|e| io(&e))?;
@@ -578,7 +588,11 @@ pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> 
         let data = archive.read(name).map_err(|e| io(&e))?.unwrap_or_default();
         let into = match &mut unpack {
             Some(into) => into,
-            None => unpack.insert(Unpack::new(Path::new(path), stem).map_err(|e| io(&format_args!("cannot make a folder to unpack into: {e}")))?),
+            None => {
+                // Only check write access when the package actually needs to unpack samples.
+                s.check_write(beside)?;
+                unpack.insert(Unpack::new(Path::new(path), stem).map_err(|e| io(&format_args!("cannot make a folder to unpack into: {e}")))?)
+            }
         };
         let target = into.write(name, &data).map_err(|e| io(&format_args!("cannot unpack {name}: {e}")))?.to_string_lossy().into_owned();
         point(samplers(&mut project), &packaged, name, &target);

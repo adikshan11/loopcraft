@@ -796,7 +796,9 @@ impl Session {
             Some(path) => Path::new(path).parent().map(Path::to_path_buf),
             None => crate::autosave::data_dir(),
         };
-        base.map(|dir| dir.join("recordings")).ok_or_else(|| Error::Io("no folder to keep recordings in: save the project first".into()))
+        let dir = base.map(|dir| dir.join("recordings")).ok_or_else(|| Error::Io("no folder to keep recordings in: save the project first".into()))?;
+        self.check_write(&dir).map_err(|e| Error::BadParam(format!("cannot write to {}: {e}; use file.saveAs inside a write root first", dir.display())))?;
+        Ok(dir)
     }
 
     /// Keeps a recorded take that capture began at `start_tick`: cuts the latency it is handed
@@ -1047,6 +1049,7 @@ impl Session {
         // then the next free name is taken, and only a file made here is ever removed.
         let mut made = Err(Error::Io(format!("{}: no free file name", dir.display())));
         for file in (1..=MAX_TAKES).map(|n| dir.join(name(n))) {
+            self.check_write(&file)?;
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {
                 Ok(out) => {
                     made = Ok((file, out));
@@ -1073,9 +1076,12 @@ impl Session {
         written.map_err(|e| io(&file, e))
     }
 
-    /// The first of `name(1)`, `name(2)`… in `dir` that is not there yet.
+    /// The first of `name(1)`, `name(2)`… in `dir` that is not there yet (skipping dangling links).
     fn free_file(dir: &Path, name: impl Fn(u32) -> String) -> Result<PathBuf> {
-        (1..=MAX_TAKES).map(|n| dir.join(name(n))).find(|f| !f.exists()).ok_or_else(|| Error::Io(format!("{}: no free file name", dir.display())))
+        (1..=MAX_TAKES)
+            .map(|n| dir.join(name(n)))
+            .find(|f| std::fs::symlink_metadata(f).is_err())
+            .ok_or_else(|| Error::Io(format!("{}: no free file name", dir.display())))
     }
 
     /// A take to capture into ([`TakeFile`]): an unfinished one in the recordings folder, made

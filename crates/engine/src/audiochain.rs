@@ -11,10 +11,12 @@
 //! when an undo needs it: every operation is a pure function of the audio before it, and what
 //! cannot be made again (a paste, an effect's render, a stroke of the pencil) carries its own audio.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use craft_mcp::roots::{Access, Roots};
 use loopcraft_audio::FxRender;
 use loopcraft_audiofile::{WavFormat, encode_wav};
 use loopcraft_dsp::AudioBuffer;
@@ -22,7 +24,7 @@ use loopcraft_dsp::edit::{self, Edit};
 use serde_json::{Value, json};
 
 use crate::jobs::{Job, Output, Progress, Stage};
-use crate::{Error, Result};
+use crate::{Error, Result, Session};
 
 /// The most steps the chain keeps.
 pub const MAX_STEPS: usize = 100;
@@ -279,6 +281,7 @@ impl Job for EffectJob {
         Ok(Some(Output { audio: self.0.take().map(FxRender::finish).into_iter().collect(), ..Output::default() }))
     }
 
+    /// Reports how many frames of the effect render have completed so far.
     fn progress(&self) -> Progress {
         let (done, total) = self.0.as_ref().map_or((1, 1), |render| (render.rendered(), render.total()));
         Progress { done, total, stage: Stage::Rendering }
@@ -294,6 +297,8 @@ pub(crate) struct BatchJob {
     pub files: Vec<PathBuf>,
     pub out: PathBuf,
     pub edits: Vec<Edit>,
+    read_roots: Option<Roots>,
+    write_roots: Option<Roots>,
     done: usize,
     written: Vec<String>,
     skipped: Vec<Value>,
@@ -302,14 +307,26 @@ pub(crate) struct BatchJob {
 }
 
 impl BatchJob {
+    /// Creates a new batch processing job over `files`, writing WAV outputs into `out`.
     pub fn new(files: Vec<PathBuf>, out: PathBuf, edits: Vec<Edit>) -> Self {
-        BatchJob { files, out, edits, done: 0, written: Vec::new(), skipped: Vec::new(), made_out: false, finished: false }
+        BatchJob { files, out, edits, read_roots: None, write_roots: None, done: 0, written: Vec::new(), skipped: Vec::new(), made_out: false, finished: false }
+    }
+
+    /// Attaches the session's read and write roots so every input and output file is checked.
+    pub fn with_roots(mut self, read_roots: Option<Roots>, write_roots: Option<Roots>) -> Self {
+        self.read_roots = read_roots;
+        self.write_roots = write_roots;
+        self
     }
 
     /// One file read, edited and written; why not, when it is not.
     fn process(&self, file: &Path) -> std::result::Result<String, String> {
+        if self.read_roots.is_some() && std::fs::symlink_metadata(file).map_err(|e| e.to_string())?.file_type().is_symlink() {
+            return Err("refused symlink inside batch folder".into());
+        }
+        let checked_file = Session::check_root(self.read_roots.as_ref(), file, Access::Read).map_err(|e| e.to_string())?;
         let ext = file.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-        let bytes = crate::read_file(file).map_err(|e| e.to_string())?;
+        let bytes = crate::read_file(&checked_file).map_err(|e| e.to_string())?;
         let mut audio = loopcraft_audiofile::decode(bytes, ext.as_deref()).map_err(|e| e.to_string())?;
         for e in &self.edits {
             audio = edit::apply(&audio, *e, 0, usize::MAX);
@@ -319,8 +336,13 @@ impl BatchJob {
         }
         let stem = file.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("audio");
         let name = |n: usize| self.out.join(if n == 1 { format!("{stem}.wav") } else { format!("{stem} {n}.wav") });
-        let path = (1..=999).map(name).find(|path| !path.exists()).ok_or("no free file name in the output folder")?;
-        if let Err(e) = std::fs::write(&path, encode_wav(&audio, WavFormat::Pcm24)) {
+        // Use symlink_metadata so a dangling symlink is treated as taken and never followed.
+        let path = (1..=999).map(name).find(|path| std::fs::symlink_metadata(path).is_err()).ok_or("no free file name in the output folder")?;
+        Session::check_root(self.write_roots.as_ref(), &path, Access::Write).map_err(|e| e.to_string())?;
+        let wav = encode_wav(&audio, WavFormat::Pcm24);
+        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| e.to_string())?;
+        if let Err(e) = out.write_all(&wav).and_then(|()| out.flush()) {
+            drop(out);
             // A full disk leaves no half-written file behind.
             let _ = std::fs::remove_file(&path);
             return Err(e.to_string());
@@ -330,6 +352,7 @@ impl BatchJob {
 }
 
 impl Job for BatchJob {
+    /// Advances the batch job by one input file, creating the output folder only inside write roots.
     fn step(&mut self, _: usize) -> Result<Option<Output>> {
         let Some(file) = self.files.get(self.done).cloned() else {
             self.finished = true;
@@ -337,6 +360,7 @@ impl Job for BatchJob {
             return Ok(Some(Output { value, ..Output::default() }));
         };
         if !self.out.is_dir() {
+            Session::check_root(self.write_roots.as_ref(), &self.out, Access::Write)?;
             std::fs::create_dir_all(&self.out).map_err(|e| Error::Io(format!("{}: {e}", self.out.display())))?;
             self.made_out = true;
         }
@@ -348,6 +372,7 @@ impl Job for BatchJob {
         Ok(None)
     }
 
+    /// Reports how many batch input files have been processed so far.
     fn progress(&self) -> Progress {
         Progress { done: self.done, total: self.files.len(), stage: Stage::Processing }
     }

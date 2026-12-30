@@ -296,23 +296,37 @@ fn convert_notes(args: &ConvertArgs, (input, output): (Kind, Kind), out: &mut dy
     Ok(())
 }
 
+/// Serves the MCP server over stdio, either headless or bridged to a running app, confined to
+/// the required automation read and write roots.
 fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
     let roots = craft_mcp::roots::Roots::required(&args.automation_read_root, &args.automation_write_root).map_err(|e| CliError::Remote(e.to_string()))?;
     if let Some(path) = &args.source.project {
         roots.check(path, craft_mcp::roots::Access::Read).map_err(|e| CliError::Remote(e.to_string()))?;
     }
     let mut backend: Box<dyn Backend> = match args.bridge {
-        Some(port) => Box::new(access::Scoped {
-            read: args.automation_read_root.iter().map(std::path::absolute).collect::<Result<_, _>>().map_err(|e| CliError::Remote(e.to_string()))?,
-            roots,
-            backend: Box::new(
-                Bridge::connect(port, &args.auth.token()?)
-                    .map_err(|source| CliError::Connect { port, source: std::io::Error::other(source) })
-                    .inspect_err(|_| outln!(err, "start it with `loopcraft --control {port}`"))?,
-            ),
-        }),
+        Some(port) => {
+            let abs =
+                |dirs: &[std::path::PathBuf]| dirs.iter().map(std::path::absolute).collect::<Result<Vec<_>, _>>().map_err(|e| CliError::Remote(e.to_string()));
+            Box::new(access::Scoped {
+                read: abs(&args.automation_read_root)?,
+                write: abs(&args.automation_write_root)?,
+                roots,
+                backend: Box::new(
+                    Bridge::connect(port, &args.auth.token()?)
+                        .map_err(|source| CliError::Connect { port, source: std::io::Error::other(source) })
+                        .inspect_err(|_| outln!(err, "start it with `loopcraft --control {port}`"))?,
+                ),
+            })
+        }
         None => {
-            let session = open(&args.source, err)?.with_read_roots(roots.clone());
+            // Attach roots before opening a startup project so zip extraction and asset loading
+            // are confined immediately while synth-only zips in read-only roots remain allowed.
+            let mut session = Session::default().with_read_roots(roots.clone()).with_write_roots(roots.clone());
+            if let Some(name) = &args.source.demo {
+                session.execute("file.openDemo", &json!({"name": name}))?;
+            } else if let Some(path) = &args.source.project {
+                open_project(&mut session, path, err)?;
+            }
             Box::new(Headless(session.with_command_guard(move |id, params| access::check(&roots, id, params).map_err(loopcraft_engine::Error::BadParam))))
         }
     };
