@@ -42,6 +42,7 @@
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
+use craft_mcp::roots::Access;
 use loopcraft_audio::song_secs;
 use loopcraft_audiofile::{WavFormat, encode_wav, mark_wav, try_encode_wav};
 use loopcraft_dsp::AudioBuffer;
@@ -801,8 +802,30 @@ impl Session {
             None => crate::autosave::data_dir(),
         };
         let dir = base.map(|dir| dir.join("recordings")).ok_or_else(|| Error::Io("no folder to keep recordings in: save the project first".into()))?;
-        self.check_write(&dir).map_err(|e| Error::BadParam(format!("cannot write to {}: {e}; use file.saveAs inside a write root first", dir.display())))?;
+        self.check_record_write(&dir)
+            .map_err(|e| Error::BadParam(format!("cannot write to {}: {e}; use file.saveAs inside a write root first", dir.display())))?;
         Ok(dir)
+    }
+
+    /// Checks `path` for writing against every write-root set in force: the roots a confined
+    /// command pinned for recording, and the roots of the request running now. Both must allow it.
+    fn check_record_write(&self, path: &Path) -> Result<()> {
+        for roots in [self.record_roots.as_ref(), self.write_roots.as_ref()].into_iter().flatten() {
+            roots.check(path, Access::Write).map_err(|e| Error::BadParam(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Pins the write roots of a confined command that arms or starts recording, and checks the
+    /// recordings folder against them now. Desktop sessions (no write roots) pin nothing.
+    pub(crate) fn pin_record_roots(&mut self) -> Result<()> {
+        if let Some(roots) = self.write_roots.clone() {
+            self.record_roots = Some(roots);
+            if self.record_audio {
+                self.recordings_dir()?;
+            }
+        }
+        Ok(())
     }
 
     /// Keeps a recorded take that capture began at `start_tick`: cuts the latency it is handed
@@ -812,7 +835,17 @@ impl Session {
     /// playlist clip: on the armed track, else the one `free_track` picks. All of it is one undo
     /// step. Undo leaves the files on disk.
     pub fn commit_take(&mut self, audio: AudioBuffer, start_tick: u32, take: &Take) -> Result<Value> {
-        self.commit_take_from(audio, start_tick, take, None)
+        let kept = self.commit_take_from(audio, start_tick, take, None);
+        self.release_record_roots();
+        kept
+    }
+
+    /// Drops the roots pinned for recording once Record is off, so that a later desktop take is
+    /// not checked against a confined command's roots.
+    fn release_record_roots(&mut self) {
+        if !self.live.armed {
+            self.record_roots = None;
+        }
     }
 
     /// [`Session::commit_take`] of the take read back from `capture`: when there is no room on the
@@ -820,7 +853,9 @@ impl Session {
     /// recorded instead, each pass the part of it the pass is, and keeps it. None of its audio is
     /// written, so nothing the disk refuses can cost the take; the result's `notice` says so.
     pub fn commit_captured_take(&mut self, audio: AudioBuffer, start_tick: u32, take: &Take, capture: &mut TakeFile) -> Result<Value> {
-        self.commit_take_from(audio, start_tick, take, Some(capture))
+        let kept = self.commit_take_from(audio, start_tick, take, Some(capture));
+        self.release_record_roots();
+        kept
     }
 
     fn commit_take_from(&mut self, mut audio: AudioBuffer, start_tick: u32, take: &Take, capture: Option<&mut TakeFile>) -> Result<Value> {
@@ -1053,7 +1088,7 @@ impl Session {
         // then the next free name is taken, and only a file made here is ever removed.
         let mut made = Err(Error::Io(format!("{}: no free file name", dir.display())));
         for file in (1..=MAX_TAKES).map(|n| dir.join(name(n))) {
-            self.check_write(&file)?;
+            self.check_record_write(&file)?;
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {
                 Ok(out) => {
                     made = Ok((file, out));
@@ -1101,6 +1136,28 @@ mod tests {
     use loopcraft_project::{ClipSource, PluginKind};
 
     use super::*;
+    use craft_mcp::roots::Roots;
+
+    /// A take armed under confined write roots is checked against them after the roots are restored
+    /// and the project moves: the recordings folder outside the pinned roots is refused, the one inside is not.
+    #[test]
+    fn a_take_checks_the_roots_its_confined_command_armed_under() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-pinned-takes-{}", std::process::id()));
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let mut s = Session::default();
+        s.record_audio = true;
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        s.pin_record_roots().unwrap();
+        // The request ends: its roots are restored, and the project is now saved outside them.
+        s.write_roots = None;
+        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
+        assert!(s.recordings_dir().is_err(), "a recordings folder outside the pinned roots must be refused");
+        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
+        assert!(s.recordings_dir().is_ok(), "a recordings folder inside the pinned roots is allowed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A session whose project is "saved" in its own temporary folder.
     fn session(name: &str) -> (Session, PathBuf) {

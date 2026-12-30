@@ -261,7 +261,20 @@ pub(crate) fn check_and_normalize(roots: &Roots, id: &str, params: &Value) -> Re
                     let raw = val.as_str().ok_or_else(|| format!("'{key}' must be a string"))?;
                     let checked = match access {
                         Access::Write => check_write_with_ext(roots, raw, added_extension(id))?,
-                        Access::Read => check_path_str(roots, raw, Access::Read)?,
+                        Access::Read => {
+                            let resolved = check_path_str(roots, raw, Access::Read)?;
+                            // Preserve a `.zip` symlink name so `file.open` still dispatches to `open_zip`
+                            // (which re-checks `read_roots` and `write_roots` on the target before unpacking).
+                            if id == "file.open"
+                                && Path::new(raw).extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                                && !Path::new(&resolved).extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                            {
+                                let abs = std::path::absolute(Path::new(raw)).map_err(|e| e.to_string())?;
+                                abs.to_str().map(str::to_string).ok_or_else(|| format!("{} is not valid Unicode", abs.display()))?
+                            } else {
+                                resolved
+                            }
+                        }
                     };
                     if let Some(obj) = out.as_object_mut() {
                         obj.insert(key.into(), json!(checked));
@@ -505,6 +518,17 @@ mod tests {
         assert!(save_path.is_absolute() && save_path.ends_with("song.loopproj"), "{save_path:?}");
         assert_eq!(calls[1].1["read_roots"], json!([read.to_str().unwrap()]));
         assert_eq!(calls[1].1["write_roots"], json!([write.to_str().unwrap()]));
+        #[cfg(unix)]
+        {
+            let target = read.join("payload");
+            std::fs::write(&target, b"PK").unwrap();
+            let link = read.join("alias.zip");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            scoped.call("engine.execute", &json!({"command": "file.open", "params": {"path": link}})).unwrap();
+            let calls = captured.lock().unwrap();
+            let forwarded = calls.last().unwrap().1["params"]["path"].as_str().unwrap();
+            assert!(Path::new(forwarded).extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")), "{forwarded}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

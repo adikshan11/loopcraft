@@ -1868,7 +1868,7 @@ fn dialog(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Check the resolved path too, because omitting `path` reuses the dialog's stored path.
     s.check_read(Path::new(&path))?;
-    if !o.soundfont.is_empty() {
+    if o.mode != Mode::IntoPattern && !o.soundfont.is_empty() {
         s.check_read(Path::new(&o.soundfont))?;
     }
     let smf = load(&path)?;

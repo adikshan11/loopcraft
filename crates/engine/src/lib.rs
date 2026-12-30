@@ -437,6 +437,10 @@ pub struct Session {
     /// The folders an agent may write to, for project-relative writes, package unpacking, exports
     /// and batch output: they are checked where the target is created or written.
     pub(crate) write_roots: Option<Roots>,
+    /// The write roots of the confined command that armed or started audio recording. The take is
+    /// checked against them when it starts and when it is kept, because the bridge restores the
+    /// previous roots before a frame starts the capture. Cleared once the take is kept and Record is off.
+    pub(crate) record_roots: Option<Roots>,
     pub project: Arc<Project>,
     /// Earlier states, oldest first, each with the label of the command that left it and whether
     /// that step put playlist tracks elsewhere: an undo or redo of such a step disarms the armed
@@ -559,6 +563,7 @@ impl Session {
             command_guard: None,
             read_roots: None,
             write_roots: None,
+            record_roots: None,
             renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
             project,
             pattern_ids: Arc::default(),
