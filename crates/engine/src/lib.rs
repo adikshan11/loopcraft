@@ -1241,7 +1241,8 @@ impl Session {
         // The playhead goes back too: a mode switch moves it to the start, which a refused take must not keep.
         let playhead_before = (self.live.start, self.with_renderer(|r| r.pos_ticks()));
         // The undo and redo steps go back too: a refused step (an undo or redo that restores a record marker) must not keep the step it took.
-        let history_before = (self.undo.clone(), self.redo.clone(), self.dirty);
+        // The unsaved flag does not: a refused command never sets it, and a script that rolled back inside it may have set it.
+        let history_before = (self.undo.clone(), self.redo.clone());
         // A command may save preferences before a confined refusal undoes it: they go back too.
         let prefs_before = prefs::stored();
         let ran = (cmd.run)(self, params);
@@ -1265,11 +1266,14 @@ impl Session {
             // command made or moved before it failed. A save that failed stored nothing either.
             (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (unstored, selected, armed);
             self.pattern_ids = pattern_ids;
-            (self.undo, self.redo, self.dirty) = history_before;
+            (self.undo, self.redo) = history_before;
             let (start, tick) = playhead_before;
             let start_moved = self.live.start != start;
             let mode_moved = self.song_mode != recording_before.3;
             self.live.start = start;
+            // The renderer hears the restored mode and project before the playhead moves: a jump asked for while it
+            // still plays in song mode waits for a later line instead of moving now.
+            self.sync();
             // Playback that was running keeps its place, unless the command moved the start or the mode (a switch to
             // song mode seeks to the start). A stopped transport only moves when the command ran it: it goes back.
             if start_moved || mode_moved || !recording_before.2 {
@@ -1278,8 +1282,6 @@ impl Session {
                     self.with_renderer(|r| r.jump(tick));
                 }
             }
-            // The renderer heard the refused command's project and transport before it was put back: it hears the restored one.
-            self.sync();
             return result;
         }
         // A script running starts its one step from what was saved too, the states it loaded aside.
