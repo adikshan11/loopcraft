@@ -181,9 +181,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let copy = dir.join("autosave-1.loopproj");
         std::fs::write(&copy, b"the copy the user has").unwrap();
-        let mut s = Session { copy: Some(copy.clone()), autosaved: Some(7), ..Session::default() };
-        s.read_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
-        s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+        let roots = || Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+        let mut s = Session { copy: Some(copy.clone()), autosaved: Some(7), read_roots: roots(), write_roots: roots(), ..Session::default() };
         s.set_take_open(true);
         assert!(s.execute("file.recover", &json!({})).is_err(), "a refused recovery is an error");
         assert_eq!(s.copy, Some(copy.clone()), "the copy pointer is untouched");

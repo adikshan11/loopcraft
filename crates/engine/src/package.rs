@@ -883,9 +883,8 @@ mod tests {
         let a = encode_wav(&tone(220.0), WavFormat::Pcm16);
         package_of(&path, &[("samples/a.wav", a.as_slice())]);
         let before = names_in(&dir);
-        let mut s = Session::default();
-        s.read_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
-        s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+        let roots = || Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+        let mut s = Session { read_roots: roots(), write_roots: roots(), ..Session::default() };
         s.set_take_open(true);
         assert!(s.execute("file.openZip", &json!({"path": path.to_str().unwrap()})).is_err(), "a refused open is an error");
         assert_eq!(names_in(&dir), before, "the folder keeps exactly the names it had");
