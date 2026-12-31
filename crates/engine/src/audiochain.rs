@@ -78,6 +78,7 @@ impl Op {
 /// The editor's markers and gain envelope (frames and decibels), as they were before a step.
 pub(crate) type Marks = (Vec<usize>, Vec<(usize, f32)>);
 
+#[derive(Clone)]
 pub(crate) struct Step {
     pub label: String,
     pub op: Op,
@@ -111,12 +112,14 @@ impl Regions {
 
 /// Once the oldest edit falls out of undo, Revert still needs the original
 /// markers and Apply still needs the changes to the sampler's regions.
+#[derive(Clone)]
 struct Folded {
     markers: Vec<usize>,
     regions: Regions,
 }
 
 /// The edits made to one open sample.
+#[derive(Clone)]
 pub(crate) struct Work {
     /// The channel (by id), the pad and the file the edits are of.
     pub channel: u32,

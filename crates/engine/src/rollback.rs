@@ -41,6 +41,8 @@ pub(crate) struct Rollback {
     denied_files: std::collections::BTreeSet<String>,
     /// The file the project was opened from or saved to: a replacement sets it, so a refused one puts it back.
     path: Option<String>,
+    /// The sample edits open in the editor: a refused command may have committed or closed them, so they come back.
+    work: Option<crate::audiochain::Work>,
     /// The live state and the controllers, kept only by a command that replaces the project: `replace_project` resets
     /// both (the links, the retained channels, the patterns followed, the automation pass).
     replacing: Option<(Live, Controllers)>,
@@ -68,6 +70,7 @@ impl Rollback {
             denied_hosts: s.denied_hosts.clone(),
             denied_files: s.denied_files.clone(),
             path: s.path.clone(),
+            work: s.editing.work.clone(),
             replacing: None,
         }
     }
@@ -98,6 +101,7 @@ impl Rollback {
         s.denied_hosts = self.denied_hosts;
         s.denied_files = self.denied_files;
         s.path = self.path;
+        s.editing.work = self.work;
         if let Some((live, controllers)) = self.replacing {
             s.live = live;
             s.controllers = controllers;
@@ -108,6 +112,19 @@ impl Rollback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused command gives back the sample edits it let go of: a script that commits or closes the editor and then
+    /// fails keeps the edits it had, not an empty editor.
+    #[test]
+    fn a_refused_command_gives_back_the_sample_edits_it_closed() {
+        let mut s = Session::default();
+        let base = std::sync::Arc::new(loopcraft_dsp::AudioBuffer::default());
+        s.editing.work = Some(crate::audiochain::Work::new(1, 0, "sample.wav".into(), base, 1 << 20));
+        let rolled = Rollback::take(&s);
+        s.editing.work = None;
+        rolled.restore(&mut s);
+        assert_eq!(s.editing.work.as_ref().map(|w| w.file.as_str()), Some("sample.wav"), "the open edits are back");
+    }
     use craft_mcp::roots::Roots;
 
     /// A refused replacement puts back what replacing the project reset in the controllers and the live state.

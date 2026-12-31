@@ -2250,9 +2250,5 @@ pub(crate) fn export_midi_with(s: &mut Session, p: &Value, publish: Publish) -> 
 }
 
 #[cfg(test)]
-#[path = "../../audiofile/src/sf2_fixture.rs"]
-mod sf2_fixture;
-
-#[cfg(test)]
 #[path = "tests_midiio.rs"]
 mod tests;

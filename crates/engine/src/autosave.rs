@@ -180,14 +180,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let copy = dir.join("autosave-1.loopproj");
-        std::fs::write(&copy, b"the copy the user has").unwrap();
+        // A valid project: without the guard the copy would be read and recovered, so the refusal is what keeps it.
+        let bytes = serde_json::to_vec(&Project::default()).unwrap();
+        std::fs::write(&copy, &bytes).unwrap();
         let roots = || Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
         let mut s = Session { copy: Some(copy.clone()), autosaved: Some(7), read_roots: roots(), write_roots: roots(), ..Session::default() };
         s.set_take_open(true);
         assert!(s.execute("file.recover", &json!({})).is_err(), "a refused recovery is an error");
         assert_eq!(s.copy, Some(copy.clone()), "the copy pointer is untouched");
         assert_eq!(s.autosaved, Some(7), "the autosave marker is untouched");
-        assert_eq!(std::fs::read(&copy).unwrap(), b"the copy the user has", "the file it names is untouched");
+        assert_eq!(std::fs::read(&copy).unwrap(), bytes, "the file it names is untouched");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

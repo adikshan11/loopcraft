@@ -427,8 +427,14 @@ static ENTRY: clap_plugin_entry = clap_plugin_entry { clap_version: CLAP_VERSION
 /// The stand-ins as the file `stand.clap`, kept loaded by the returned handle.
 /// The stand-in's file, absolute as every plugin the host is given must be: the host never searches for a bare or relative
 /// name. The library is remembered under this path, and loads of it name the same path.
+/// The stand-in's path as text. The library is registered under it and the project names it: both take this one
+/// string, so a temporary folder whose name is not UTF-8 cannot make the two differ.
+fn stand_string() -> String {
+    std::env::temp_dir().join("stand.clap").to_string_lossy().into_owned()
+}
+
 fn stand_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("stand.clap")
+    std::path::PathBuf::from(stand_string())
 }
 
 /// The stand-in library, registered under its absolute path, so loads of that path find it.
@@ -589,7 +595,7 @@ fn the_render_plays_an_installed_instrument_through_the_host() {
     let _lib = library();
     crate::install();
     let mut p = Project::default();
-    let entry = Hosted { path: stand_path().to_string_lossy().into_owned(), id: "test.synth".into(), name: "Synth".into(), uid: 1, ..Hosted::default() };
+    let entry = Hosted { path: stand_string(), id: "test.synth".into(), name: "Synth".into(), uid: 1, ..Hosted::default() };
     p.channels[0].plugin = Plugin::of_hosted(entry, true);
     p.channels[0].volume = 1.0;
     let id = p.channels[0].id;

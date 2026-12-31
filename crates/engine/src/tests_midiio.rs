@@ -2777,7 +2777,7 @@ fn a_refused_new_project_import_caches_no_soundfont() {
     let path = dir.join("one.mid");
     std::fs::write(&path, raw_midi(96, &[vec![(0, &[0x90, 60, 100][..]), (96, &[0x80, 60, 0][..])]])).unwrap();
     let font = dir.join("gm.sf2");
-    std::fs::write(&font, sf2_fixture::tiny()).unwrap();
+    std::fs::write(&font, crate::tests::sf2_fixture::tiny()).unwrap();
     let font_name = font.to_str().unwrap().to_string();
     let roots = || Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
     let mut s =

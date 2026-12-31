@@ -595,7 +595,9 @@ fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(roots) = &s.read_roots
             && roots.check(std::path::Path::new(&path), craft_mcp::roots::Access::Read).is_err()
         {
-            return Err(Error::BadParam(format!("cannot overwrite {path}: its backup would copy a project outside the read folders")));
+            return Err(Error::BadParam(format!(
+                "cannot overwrite {path}: its backup would copy a project outside the read folders; save under a new name, or choose a backup folder inside the read folders"
+            )));
         }
         // A confined save reads the backup index to rotate it, and may create the folder: the folder must be
         // readable under the read grants before anything probes or changes it, whether or not it exists yet.
@@ -603,18 +605,25 @@ fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
             && let Some(backups) = crate::workspace::backup_folder()
             && roots.check(&backups, craft_mcp::roots::Access::Read).is_err()
         {
-            return Err(Error::BadParam(format!("cannot overwrite {path}: its backups are kept outside the read folders")));
+            return Err(Error::BadParam(format!(
+                "cannot overwrite {path}: its backups are kept outside the read folders; choose a backup folder inside them, or save under a new name"
+            )));
         }
         if let Some(roots) = &s.write_roots
             && let Some(backups) = crate::workspace::backup_folder()
             && roots.check(&backups, craft_mcp::roots::Access::Write).is_err()
         {
-            return Err(Error::BadParam(format!("cannot overwrite {path}: its backup would go to {}, outside the write folders", backups.display())));
+            return Err(Error::BadParam(format!(
+                "cannot overwrite {path}: its backup would go to {}, outside the write folders; choose a backup folder inside them, or save under a new name",
+                backups.display()
+            )));
         }
         // A confined save records its backup in the list: a list that is a link cannot be recorded, so the save is
         // refused before the copy, rather than made without one. Checked after the grants above.
         if (s.read_roots.is_some() || s.write_roots.is_some()) && crate::workspace::backup_list_is_link() {
-            return Err(Error::BadParam(format!("cannot overwrite {path}: the list of its backups is a link, which LoopCraft does not follow")));
+            return Err(Error::BadParam(format!(
+                "cannot overwrite {path}: the list of its backups is a link, which LoopCraft does not follow; replace the link with a folder, or save under a new name"
+            )));
         }
     }
     // A confined save checks the backup grants only over a file it finds. A save that found none may not keep

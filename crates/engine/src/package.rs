@@ -1838,7 +1838,7 @@ mod tests {
         let lane_options = [options, json!({"split": "lanes"})];
         let out = export(&mut s, "file.export", &dir.join("lanes"), &lane_options);
         let files: Vec<&str> = out["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
-        let names: Vec<&str> = files.iter().map(|f| f.rsplit('/').next().unwrap()).collect();
+        let names: Vec<&str> = files.iter().map(|f| std::path::Path::new(f).file_name().unwrap().to_str().unwrap()).collect();
         assert_eq!(names, ["01 Lane A.wav", "02 Track 2.wav"], "{out}");
         let (a, b) = (read(files[0]), read(files[1]));
         assert!(a.frames() == mix.frames() && b.frames() == mix.frames(), "every file runs from the start of the song");
