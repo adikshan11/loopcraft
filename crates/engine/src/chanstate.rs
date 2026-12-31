@@ -126,8 +126,7 @@ mod tests {
         let state = Channel { plugin: loopcraft_project::Plugin::of_hosted(hosted, true), ..Channel::default() };
         let path = dir.join("knobs.loopchan");
         std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
-        let mut s = Session::default();
-        s.path = Some(dir.join("song.loopproj").to_str().unwrap().to_string());
+        let mut s = Session { path: Some(dir.join("song.loopproj").to_str().unwrap().to_string()), ..Session::default() };
         s.execute("channel.add", &json!({"kind": "pluck"})).unwrap();
         let roots = || Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
         s.read_roots = roots();
