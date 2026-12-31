@@ -413,6 +413,9 @@ mod tests {
         }
         run(&mut elsewhere, "mixer.addEffect", json!({"insert": 1, "kind": "delay", "preset": "Slapback"})).unwrap();
 
+        // A missing name is not answered with the presets there are: the folder is not listed for a bridged request.
+        let missing = run(&mut near, "preset.apply", json!({"insert": 1, "slot": 0, "name": "Nowhere"})).unwrap_err();
+        assert!(!missing.contains("it has:") && !missing.contains("Mine"), "a bridged lookup lists nothing: {missing}");
         // A headless session holds the same commands to its own grants.
         let mut headless = Session::default().with_read_roots(grants(&other)).with_write_roots(grants(&other));
         assert!(headless.execute("mixer.addEffect", &json!({"insert": 1, "kind": "reverb", "preset": "Mine"})).is_err());

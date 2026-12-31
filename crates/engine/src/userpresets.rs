@@ -212,9 +212,18 @@ fn take_files(plugin: &mut Plugin, saved: &Saved) {
 /// before it is opened, and the files it plays before the plugin takes them.
 pub(crate) fn load(plugin: &mut Plugin, name: &str, roots: Option<&Roots>) -> Result<()> {
     let kind = plugin.kind;
-    let Some(own) = find(kind, name) else {
-        let known: Vec<String> = presets::of(kind).map(|factory| factory.name.to_string()).chain(of(kind)).collect();
-        return Err(Error::NotFound(format!("{} has no preset '{name}' (it has: {})", kind.label(), known.join(", "))));
+    // A confined request names the preset by its exact file name and never lists the folder: a listing
+    // would show names outside its grants, and a missing name would be answered with the names there are.
+    let own = match (roots, file(kind, name).ok().filter(|path| path.is_file())) {
+        (Some(_), Some(_)) => name.to_string(),
+        (Some(_), None) => return Err(Error::NotFound(format!("{} has no preset '{name}' within the agent's file grants", kind.label()))),
+        (None, _) => match find(kind, name) {
+            Some(own) => own,
+            None => {
+                let known: Vec<String> = presets::of(kind).map(|factory| factory.name.to_string()).chain(of(kind)).collect();
+                return Err(Error::NotFound(format!("{} has no preset '{name}' (it has: {})", kind.label(), known.join(", "))));
+            }
+        },
     };
     let path = file(kind, &own)?;
     let allow = |path: &Path| match roots {
