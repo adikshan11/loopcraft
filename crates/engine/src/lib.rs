@@ -1653,8 +1653,7 @@ mod heard_plugin_tests {
         let cwd = std::env::current_dir().unwrap();
         let settled = cwd.join("Cargo.toml").to_string_lossy().into_owned();
         for read in [Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&cwd), std::slice::from_ref(&cwd)).unwrap()), None] {
-            let mut s = Session::default();
-            s.read_roots = read;
+            let mut s = Session { read_roots: read, ..Default::default() };
             let mut project = (*s.project).clone();
             let hosted = Hosted { path: "Cargo.toml".into(), id: "synth".into(), name: "SYNTH".into(), uid: 3, ..Hosted::default() };
             project.channels[0].plugin = loopcraft_project::Plugin::of_hosted(hosted, true);
