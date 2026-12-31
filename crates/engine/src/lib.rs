@@ -500,6 +500,9 @@ pub struct Session {
     /// track, as the history keeps projects, not where each track went.
     undo: Vec<HistoryStep>,
     redo: Vec<HistoryStep>,
+    /// Installed plugins whose files a confined session's grants did not cover: they stay out of the renderers'
+    /// copy of the project for this session, also when a later command runs without the grants.
+    denied_hosts: std::collections::BTreeSet<String>,
     /// Session-only pattern identities, shared with history until the pattern order changes.
     pattern_ids: Arc<patterns::PatternIds>,
     /// How many times playlist tracks have been put elsewhere: by a command (insert, delete,
@@ -623,6 +626,7 @@ impl Session {
             pattern_ids: Arc::default(),
             undo: Vec::new(),
             redo: Vec::new(),
+            denied_hosts: std::collections::BTreeSet::new(),
             track_edits: 0,
             bank,
             sample_revisions: std::collections::HashMap::new(),
@@ -712,20 +716,43 @@ impl Session {
     /// keeps it, as it was saved). A copy already loaded for this project stays as it is, with its state: a
     /// confined request does not rebuild it.
     fn heard_project(&self) -> Arc<Project> {
-        let Some(roots) = &self.read_roots else { return self.project.clone() };
         let hosts = self.with_renderer(|r| r.hosts());
+        let roots = self.read_roots.as_ref();
         let loaded = |plugin: &loopcraft_project::Plugin| plugin.hosted.as_ref().is_some_and(|hosted| hosts.plays(hosted));
-        let hidden = |plugin: &loopcraft_project::Plugin| unreadable_plugin(roots, plugin) && !loaded(plugin);
-        if !self.project.plugins().any(hidden) {
+        let denied = |plugin: &loopcraft_project::Plugin| {
+            plugin.hosted.as_ref().is_some_and(|hosted| self.denied_hosts.contains(&hosted.path)) || roots.is_some_and(|roots| unreadable_plugin(roots, plugin))
+        };
+        let hidden = |plugin: &loopcraft_project::Plugin| denied(plugin) && !loaded(plugin);
+        // The file as the grants resolve it: a loader gets this absolute path, never the stored name, which a
+        // system loader could look up elsewhere.
+        let checked = |plugin: &loopcraft_project::Plugin| -> Option<String> {
+            let hosted = plugin.hosted.as_ref().filter(|hosted| !hosted.path.is_empty())?;
+            roots?.check(std::path::Path::new(&hosted.path), Access::Read).ok()?.to_str().map(str::to_string)
+        };
+        let rewritten =
+            |plugin: &loopcraft_project::Plugin| checked(plugin).is_some_and(|path| plugin.hosted.as_ref().is_some_and(|hosted| hosted.path != path));
+        if !self.project.plugins().any(|plugin| hidden(plugin) || rewritten(plugin)) {
             return self.project.clone();
         }
         let mut heard = (*self.project).clone();
         for plugin in heard.plugins_mut() {
             if hidden(&*plugin) {
                 plugin.hosted = None;
+            } else if let Some(path) = checked(&*plugin)
+                && let Some(hosted) = plugin.hosted.as_mut()
+            {
+                hosted.path = path;
             }
         }
         Arc::new(heard)
+    }
+
+    /// Remembers the installed plugins a confined session's grants do not cover (see `denied_hosts`).
+    fn remember_denied_hosts(&mut self) {
+        let Some(roots) = self.read_roots.as_ref() else { return };
+        let denied: Vec<String> =
+            self.project.hosted().filter(|hosted| !hosted.path.is_empty() && unreadable_path(roots, &hosted.path)).map(|hosted| hosted.path.clone()).collect();
+        self.denied_hosts.extend(denied);
     }
 
     /// `project` as any renderer may hear it: for a confined session, a copy without the installed plugins
@@ -774,6 +801,7 @@ impl Session {
                 self.unkept.push(warning);
             }
         }
+        self.remember_denied_hosts();
         let (project, bank, mode, metronome) = (self.heard_project(), self.bank.clone(), self.play_mode(), self.metronome);
         let (lead_in, count_bars, recording) = (self.lead_in(), self.record.precount_bars, self.live.armed);
         let start = if self.record.remember_start { self.live.start } else { 0.0 };
@@ -1212,6 +1240,8 @@ impl Session {
         let markers_before = self.record_markers();
         // The playhead goes back too: a mode switch moves it to the start, which a refused take must not keep.
         let playhead_before = (self.live.start, self.with_renderer(|r| r.pos_ticks()));
+        // The undo and redo steps go back too: a refused step (an undo or redo that restores a record marker) must not keep the step it took.
+        let history_before = (self.undo.clone(), self.redo.clone(), self.dirty);
         // A command may save preferences before a confined refusal undoes it: they go back too.
         let prefs_before = prefs::stored();
         let ran = (cmd.run)(self, params);
@@ -1235,13 +1265,14 @@ impl Session {
             // command made or moved before it failed. A save that failed stored nothing either.
             (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (unstored, selected, armed);
             self.pattern_ids = pattern_ids;
+            (self.undo, self.redo, self.dirty) = history_before;
             let (start, tick) = playhead_before;
             let start_moved = self.live.start != start;
+            let mode_moved = self.song_mode != recording_before.3;
             self.live.start = start;
-            // Playback that was running keeps its place, unless the command moved the start. A stopped transport
-            // only moves when the command ran it, so its position is put back; a moved one is never jumped to
-            // when nothing moved it.
-            if start_moved || !recording_before.2 {
+            // Playback that was running keeps its place, unless the command moved the start or the mode (a switch to
+            // song mode seeks to the start). A stopped transport only moves when the command ran it: it goes back.
+            if start_moved || mode_moved || !recording_before.2 {
                 let now = self.with_renderer(|r| r.pos_ticks());
                 if now != tick {
                     self.with_renderer(|r| r.jump(tick));
@@ -1396,8 +1427,8 @@ impl Session {
 
     /// The record markers the song has, as they stand: a command that adds one, or moves one, during playback starts
     /// a take when the song passes it.
-    fn record_markers(&self) -> Vec<loopcraft_project::Marker> {
-        self.project.markers.iter().filter(|marker| marker.kind == MarkerKind::Record).cloned().collect()
+    fn record_markers(&self) -> Vec<loopcraft_project::Tick> {
+        self.project.markers.iter().filter(|marker| marker.kind == MarkerKind::Record).map(|marker| marker.tick).collect()
     }
 
     /// After a command in a confined session (read or write roots set): when it started a take (it
@@ -1407,7 +1438,7 @@ impl Session {
     /// `before`, and playback the command started is stopped.
     /// `before` is audio recording, Record and playback as they were when the command began.
     /// Clears the pins once no take can start: Record is off, nothing plays and the desktop has no take open.
-    fn confine_started_recording(&mut self, before: (bool, bool, bool, bool), markers_before: Vec<loopcraft_project::Marker>) -> Result<()> {
+    fn confine_started_recording(&mut self, before: (bool, bool, bool, bool), markers_before: Vec<loopcraft_project::Tick>) -> Result<()> {
         let (audio_before, armed_before, playing_before, song_before) = before;
         let recording = self.record_audio && self.live.armed;
         let playing = self.with_renderer(|r| r.playing);
@@ -1421,8 +1452,11 @@ impl Session {
         let audio_switched_on = !audio_before && self.record_audio && playing;
         // A record marker this command added, during playback with audio recording on, arms Record when the
         // song passes it (the desktop arms it, with the bridge's roots already restored): its folders are pinned now.
-        let marker_added = self.record_markers() != markers_before && self.record_audio && playing && !armed_before;
-        let started = started_playback || audio_switched_on || marker_added || (recording && !(audio_before && armed_before));
+        // A record marker is reached only in song mode, so a switch to song mode during such playback counts too.
+        let markers = self.record_markers();
+        let marker_added = self.record_audio && playing && !armed_before && markers.iter().any(|tick| !markers_before.contains(tick));
+        let entered_song = !song_before && self.song_mode && self.record_audio && playing && !armed_before && !markers.is_empty();
+        let started = started_playback || audio_switched_on || marker_added || entered_song || (recording && !(audio_before && armed_before));
         // Pins last while Record is armed or playback runs (a marker may arm it). Once both have stopped, a
         // take that never came holds nothing, so a later request is not checked against this one's folders.
         if !self.live.armed && !playing && !self.take_open {
@@ -1531,6 +1565,48 @@ mod bundle_link_tests {
         std::os::unix::fs::symlink(&outside, shared.join("kit.so")).unwrap();
         std::os::unix::fs::symlink(&shared, bundle.join("Contents").join("MacOS")).unwrap();
         assert!(unreadable_path(&roots(), &bundle.to_string_lossy()), "a nested link under a linked folder is refused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod heard_plugin_tests {
+    use super::*;
+    use loopcraft_project::Hosted;
+
+    /// The renderers hear a plugin by the absolute file its read grants resolve, not by a stored name a system loader
+    /// could look up elsewhere.
+    #[test]
+    fn a_plugin_is_heard_by_its_resolved_absolute_path() {
+        let cwd = std::env::current_dir().unwrap();
+        let roots = craft_mcp::roots::Roots::required(std::slice::from_ref(&cwd), std::slice::from_ref(&cwd)).unwrap();
+        let mut s = Session::default().with_read_roots(roots);
+        let hosted = Hosted { path: "Cargo.toml".into(), id: "synth".into(), name: "SYNTH".into(), uid: 3, ..Hosted::default() };
+        s.edit().channels[0].plugin = loopcraft_project::Plugin::of_hosted(hosted, true);
+        let heard = s.heard_project();
+        let path = heard.hosted().next().map(|h| h.path.clone()).unwrap_or_default();
+        assert!(std::path::Path::new(&path).is_absolute() && path.ends_with("Cargo.toml"), "{path}");
+        assert_eq!(s.project.hosted().next().map(|h| h.path.as_str()), Some("Cargo.toml"), "the project keeps the stored name");
+    }
+
+    /// A plugin the grants refused stays out of the renderers' copy after a sync, also when a later command runs
+    /// without the grants (an automatic desktop command): the denial is remembered for the session.
+    #[test]
+    fn a_denied_plugin_stays_out_after_the_grants_are_gone() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-denied-plugin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let grant = dir.join("grant");
+        std::fs::create_dir_all(&grant).unwrap();
+        let roots = craft_mcp::roots::Roots::required(std::slice::from_ref(&grant), std::slice::from_ref(&grant)).unwrap();
+        let mut s = Session::default().with_read_roots(roots);
+        let outside = dir.join("elsewhere.clap");
+        std::fs::write(&outside, b"plugin").unwrap();
+        let hosted = Hosted { path: outside.to_string_lossy().into(), id: "synth".into(), name: "SYNTH".into(), uid: 5, ..Hosted::default() };
+        s.edit().channels[0].plugin = loopcraft_project::Plugin::of_hosted(hosted, true);
+        s.sync();
+        assert_eq!(s.heard_project().hosted().count(), 0, "denied while the grants are there");
+        s.read_roots = None;
+        assert_eq!(s.heard_project().hosted().count(), 0, "still denied when a command runs without the grants");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

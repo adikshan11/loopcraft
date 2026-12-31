@@ -1199,26 +1199,73 @@ mod tests {
     }
 
     /// A record marker added during confined playback with audio recording on arms Record when the song passes it,
-    /// so the folders of the write grants are pinned at once, as they are when Record is armed by a request. The
-    /// take is open in the desktop, as it is for a marker the song passes during a take.
+    /// so the folders of the write grants are pinned at once. The request goes through `engine.executeConfined`
+    /// with canonical roots, as the bridge sends them; the take is open in the desktop.
     #[test]
     fn a_record_marker_added_during_playback_pins_its_folders() {
         let (mut s, dir) = session("marker-during-playback");
         let inside = dir.join("inside");
         std::fs::create_dir_all(&inside).unwrap();
+        let (dir, inside) = (dir.canonicalize().unwrap(), inside.canonicalize().unwrap());
         s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
-        // Unconfined desktop playback first: the grants come after, as the bridge restores them for a request.
+        // Unconfined desktop playback first: the request's grants come with the request, as the bridge sends them.
         s.execute("transport.play", &json!({})).unwrap();
         assert!(s.with_renderer(|r| r.playing), "playback runs");
-        s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&inside)).unwrap());
         s.record_audio = true;
         s.set_take_open(true);
-        assert!(!s.live.armed, "Record is not armed by the request");
-        assert!(s.record_roots.is_empty(), "nothing is pinned before the marker");
-        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
+        assert!(!s.live.armed && s.record_roots.is_empty(), "Record is not armed, and nothing is pinned, before the marker");
+        let reply = s.control(
+            "engine.executeConfined",
+            &json!({"command": "marker.add", "params": {"kind": "record", "tick": 480}, "read_roots": [dir], "write_roots": [inside]}),
+        );
+        assert!(matches!(reply, Some(Ok(_))), "{reply:?}");
         assert_eq!(s.record_roots, vec![vec![inside.clone()]], "the marker's take is pinned to the write folders");
         s.execute("transport.stop", &json!({})).unwrap();
         s.set_take_open(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A confined switch to song mode during playback that is already running reaches the song's record markers,
+    /// so the write folders are pinned by that request (the markers are reached only in song mode).
+    #[test]
+    fn a_song_switch_during_playback_pins_its_folders_for_a_record_marker() {
+        let (mut s, dir) = session("song-switch-pins");
+        let inside = dir.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        let (dir, inside) = (dir.canonicalize().unwrap(), inside.canonicalize().unwrap());
+        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
+        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
+        s.execute("transport.play", &json!({})).unwrap();
+        s.record_audio = true;
+        s.set_take_open(true);
+        assert!(s.record_roots.is_empty(), "nothing is pinned before the switch");
+        let reply = s
+            .control("engine.executeConfined", &json!({"command": "transport.mode", "params": {"mode": "song"}, "read_roots": [dir], "write_roots": [inside]}));
+        assert!(matches!(reply, Some(Ok(_))), "{reply:?}");
+        assert_eq!(s.record_roots, vec![vec![inside.clone()]], "the switch pins the write folders");
+        s.execute("transport.stop", &json!({})).unwrap();
+        s.set_take_open(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A redo that restores a record marker, refused because the take has no folder, leaves the redo step where it
+    /// was: the refused command does not consume the history it stepped through.
+    #[test]
+    fn a_refused_redo_keeps_its_history_step() {
+        let (mut s, dir) = session("refused-redo");
+        let inside = dir.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
+        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.can_redo() && !s.can_undo(), "the marker's step is undone");
+        s.execute("transport.play", &json!({})).unwrap();
+        s.record_audio = true;
+        let read = craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+        s.read_roots = Some(read);
+        assert!(s.execute("edit.redo", &json!({})).is_err(), "the restored take has no write folder");
+        assert!(s.can_redo() && !s.can_undo(), "the refused redo kept its step");
+        assert!(!s.project.markers.iter().any(|m| m.kind == loopcraft_project::MarkerKind::Record), "the marker is not restored");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1293,6 +1340,25 @@ mod tests {
     }
 
     /// A session whose project is "saved" in its own temporary folder.
+    /// A refused one-click recording during playback that is already running leaves the playhead where the playback
+    /// is: the switch to song mode seeks the start, and the refusal puts that back, playback still running.
+    #[test]
+    fn a_refused_one_click_recording_keeps_a_running_playhead() {
+        let (mut s, dir) = session("refused-one-click-playhead");
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
+        s.execute("transport.play", &json!({})).unwrap();
+        s.with_renderer(|r| r.jump(480.0));
+        assert_eq!(s.live.start, 0.0, "the remembered start is still the start");
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        assert!(s.execute("tools.recordAudio", &json!({})).is_err(), "a take outside the write folders is refused");
+        assert_eq!(s.with_renderer(|r| r.pos_ticks()), 480.0, "the running playhead was not rewound to the start");
+        assert!(s.with_renderer(|r| r.playing), "playback that was running keeps running");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A refused command is a failed command: the project, the audio recording and Record are as they
     /// were before it, even though the command had already begun the take.
     #[test]
