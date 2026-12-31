@@ -351,6 +351,7 @@ pub(crate) fn keep_backup(path: &str, write: impl FnOnce(&Path) -> std::io::Resu
 /// LoopCraft's to remove.
 fn made_in(dir: &Path) -> std::result::Result<Vec<Made>, String> {
     let list = dir.join(MADE);
+    refuse_linked(&list)?;
     let mut made: Vec<Made> = match crate::read_file(&list) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", list.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -360,7 +361,18 @@ fn made_in(dir: &Path) -> std::result::Result<Vec<Made>, String> {
     Ok(made)
 }
 
+/// The list of backups is LoopCraft's own file: a link at its name is refused, for reading and for writing,
+/// since either would reach the file the link points to, wherever that is.
+fn refuse_linked(list: &Path) -> std::result::Result<(), String> {
+    if std::fs::symlink_metadata(list).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!("{}: the list of backups is a link, which LoopCraft does not follow", list.display()));
+    }
+    Ok(())
+}
+
+/// Writes the list of backups the app made in `dir`, refusing a list that is a link.
 fn list_made(dir: &Path, made: &[Made]) -> std::result::Result<(), String> {
+    refuse_linked(&dir.join(MADE))?;
     let json = serde_json::to_vec(made).map_err(|e| e.to_string())?;
     let written = craft_atomic::atomic_write(&dir.join(MADE), &json);
     // Tests fail the flush of the folder once, after the list took its place, and may then have it
@@ -500,7 +512,13 @@ fn settle<T>(kept: &Made, failed: bool, changed: std::result::Result<T, String>)
 fn change_made<T>(dir: &Path, anew: bool, change: impl FnOnce(&mut Vec<Made>) -> std::result::Result<T, String>) -> std::result::Result<T, String> {
     // Held until the file is closed, also by a process that dies.
     let _turn = take_turn(dir).map_err(|e| format!("{}: {e}", dir.join(TURN).display()))?;
-    let mut made = made_in(dir).or_else(|e| if anew { Ok(Vec::new()) } else { Err(e) })?;
+    // A list that is absent starts empty with `anew`; one that is there but cannot be read is kept as it is:
+    // starting it again would orphan the backups it names.
+    let mut made = match made_in(dir) {
+        Ok(made) => made,
+        Err(_) if anew && std::fs::symlink_metadata(dir.join(MADE)).is_err() => Vec::new(),
+        Err(e) => return Err(e),
+    };
     let settled = over().clone();
     let failed = |m: &Made| settled.iter().any(|(s, failed)| *failed && s.is(m));
     // A failed save's copy that will not go yet stays pending, out of the rotation, for the next try.
@@ -1842,5 +1860,26 @@ pub(crate) mod tests {
         #[cfg(unix)]
         failed_save_leaves_the_backups(s);
         two_sessions_share_the_backups(s);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod linked_list_tests {
+    use super::*;
+
+    /// The list of backups is not followed through a link, for reading or for writing: the file it points to
+    /// keeps what it had, and the list is not changed.
+    #[test]
+    fn a_linked_list_of_backups_is_refused_and_its_target_kept() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-linked-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("elsewhere.json");
+        std::fs::write(&target, b"[]").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join(MADE)).unwrap();
+        assert!(made_in(&dir).is_err(), "read");
+        assert!(list_made(&dir, &[]).is_err(), "write");
+        assert_eq!(std::fs::read(&target).unwrap(), b"[]");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

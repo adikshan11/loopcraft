@@ -332,6 +332,11 @@ impl Held {
 }
 
 /// A command's answer with `warnings` added to those it gave (an answer of nothing becomes one of them).
+/// Whether `plugin` is an installed plugin whose file `roots` do not cover: no renderer may load it.
+fn unreadable_plugin(roots: &Roots, plugin: &loopcraft_project::Plugin) -> bool {
+    plugin.hosted.as_ref().is_some_and(|hosted| !hosted.path.is_empty() && roots.check(std::path::Path::new(&hosted.path), Access::Read).is_err())
+}
+
 fn with_warnings(value: Value, warnings: Vec<String>) -> Value {
     if warnings.is_empty() {
         return value;
@@ -641,37 +646,57 @@ impl Session {
         if self.song_mode { PlayMode::Song } else { PlayMode::Pattern(self.pattern) }
     }
 
-    /// The project as the renderer may load it. A confined session loads no plugin file its read grants
-    /// do not cover: a hosted plugin whose file is outside them is heard as not installed, so its file is
-    /// never opened (the project itself keeps it, as it was saved).
     /// A warning for each installed plugin of the open project that a confined session may not load: its file
     /// is outside the read grants, so [`heard_project`] leaves it unloaded and the project keeps its entry.
     fn unloaded_plugins(&self) -> Vec<String> {
         let Some(roots) = &self.read_roots else { return Vec::new() };
+        let hosts = self.with_renderer(|r| r.hosts());
         self.project
             .hosted()
-            .filter(|hosted| !hosted.path.is_empty() && roots.check(std::path::Path::new(&hosted.path), Access::Read).is_err())
+            .filter(|hosted| !hosted.path.is_empty() && !hosts.plays(hosted))
+            .filter(|hosted| roots.check(std::path::Path::new(&hosted.path), Access::Read).is_err())
             .map(|hosted| format!("{}: its plugin file is outside the agent's read grants, so it is not loaded", hosted.name))
             .collect()
     }
 
-    /// The project the renderer hears: a confined session's copy with each plugin outside its read grants
-    /// unloaded, and the project itself otherwise.
+    /// The project the renderer hears. A confined session loads no plugin file its read grants do not cover: a
+    /// hosted plugin outside them is heard as not installed, so its file is never opened (the project itself
+    /// keeps it, as it was saved). A copy already loaded for this project stays as it is, with its state: a
+    /// confined request does not rebuild it.
     fn heard_project(&self) -> Arc<Project> {
         let Some(roots) = &self.read_roots else { return self.project.clone() };
-        let outside = |plugin: &loopcraft_project::Plugin| {
-            plugin.hosted.as_ref().is_some_and(|hosted| !hosted.path.is_empty() && roots.check(std::path::Path::new(&hosted.path), Access::Read).is_err())
-        };
-        if !self.project.plugins().any(outside) {
+        let hosts = self.with_renderer(|r| r.hosts());
+        let loaded = |plugin: &loopcraft_project::Plugin| plugin.hosted.as_ref().is_some_and(|hosted| hosts.plays(hosted));
+        let hidden = |plugin: &loopcraft_project::Plugin| unreadable_plugin(roots, plugin) && !loaded(plugin);
+        if !self.project.plugins().any(hidden) {
             return self.project.clone();
         }
         let mut heard = (*self.project).clone();
         for plugin in heard.plugins_mut() {
-            if outside(&*plugin) {
+            if hidden(&*plugin) {
                 plugin.hosted = None;
             }
         }
         Arc::new(heard)
+    }
+
+    /// `project` as any renderer may hear it: for a confined session, a copy without the installed plugins
+    /// whose files its read grants do not cover. Every offline render takes its project from here, so no
+    /// render loads such a plugin, whichever path asked for it.
+    pub(crate) fn hearable(&self, project: &Project) -> Project {
+        let mut heard = project.clone();
+        for plugin in heard.plugins_mut() {
+            self.hearable_plugin(plugin);
+        }
+        heard
+    }
+
+    /// Takes the installed plugin `plugin` out of what a renderer loads when a confined session may not read
+    /// its file. The plugin keeps its place and settings in the project it came from.
+    pub(crate) fn hearable_plugin(&self, plugin: &mut loopcraft_project::Plugin) {
+        if self.read_roots.as_ref().is_some_and(|roots| unreadable_plugin(roots, plugin)) {
+            plugin.hosted = None;
+        }
     }
 
     /// Pushes the project, sample bank and play mode to the renderer: what the project needs is
@@ -1136,13 +1161,22 @@ impl Session {
         // Record and playback as the command found them: a confined command that starts a take it
         // may not keep fails here, inside this command, so the rollback below undoes the whole of it.
         let recording_before = (self.record_audio, self.live.armed, self.with_renderer(|r| r.playing), self.song_mode);
+        // The playhead goes back too: a mode switch moves it to the start, which a refused take must not keep.
+        let playhead_before = self.live.start;
         // A command may save preferences before a confined refusal undoes it: they go back too.
         let prefs_before = prefs::stored();
-        let result = (cmd.run)(self, params).and_then(|value| self.confine_started_recording(recording_before).map(|()| value));
+        let ran = (cmd.run)(self, params);
+        // Only a take the grants refuse after the command ran undoes the preferences it saved: a command
+        // that failed by itself keeps what it stored (`file.recent` removes a missing project and says so).
+        let undo_prefs = ran.is_ok();
+        let result = match ran {
+            Ok(value) => self.confine_started_recording(recording_before).map(|()| value),
+            Err(e) => Err(e),
+        };
         if result.is_err() {
             // What it let go of comes back as it was.
             self.unkept.clear();
-            if prefs::revert(&prefs_before) {
+            if undo_prefs && prefs::revert(&prefs_before) {
                 self.apply_prefs(&prefs_before);
             }
             // A script that failed may have let go of installed plugins, which load again: it put
@@ -1155,6 +1189,10 @@ impl Session {
             // command made or moved before it failed. A save that failed stored nothing either.
             (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (unstored, selected, armed);
             self.pattern_ids = pattern_ids;
+            if self.live.start != playhead_before {
+                self.live.start = playhead_before;
+                self.with_renderer(|r| r.jump(playhead_before));
+            }
             // The renderer heard the refused command's project and transport before it was put back: it hears the restored one.
             self.sync();
             return result;
@@ -1317,7 +1355,15 @@ impl Session {
         // folders are pinned now). Playback that was already running is not this command's: an unrelated
         // command during it takes no grant.
         let started_playback = !playing_before && playing && self.record_audio;
-        let started = started_playback || (recording && !(audio_before && armed_before));
+        // Audio recording switched on by `options.set` during playback that is already running: a record
+        // marker may arm Record in it, so the folders are pinned now as well.
+        let audio_switched_on = !audio_before && self.record_audio && playing;
+        let started = started_playback || audio_switched_on || (recording && !(audio_before && armed_before));
+        // Pins last while Record is armed or playback runs (a marker may arm it). Once both have stopped, a
+        // take that never came holds nothing, so a later request is not checked against this one's folders.
+        if !self.live.armed && !playing {
+            self.record_roots.clear();
+        }
         if !started || (self.read_roots.is_none() && self.write_roots.is_none()) {
             return Ok(());
         }

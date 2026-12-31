@@ -998,6 +998,8 @@ impl LoopcraftApp {
         let (Some(pos), Some(recorder)) = (self.take.take(), self.recorder.as_mut()) else { return };
         let (waited, stopped, saved) = (std::mem::take(&mut self.waited), recorder.stop(), loopcraft_engine::prefs::stored());
         let kept = stopped.and_then(|mut file| {
+            // Read before the commit: it releases the pinned folders once Record is off, which this check needs.
+            let folder_refused = self.session.take_folder_refused();
             let committed = file.read().and_then(|audio| {
                 let input = recording::picked(audio.channels.len(), saved.input_channel as usize, saved.input_stereo);
                 let audio = recording::chosen(audio, saved.input_channel as usize, saved.input_stereo, saved.mono_files);
@@ -1029,7 +1031,7 @@ impl LoopcraftApp {
                 }
                 // A take an agent's pinned folders no longer cover (the project moved, or the grants changed) is
                 // kept where it was recorded, as a full disk keeps it, rather than discarded.
-                Err(e) if file.frames() > 0 && self.session.take_folder_refused() => {
+                Err(e) if file.frames() > 0 && folder_refused => {
                     let trouble = file.trouble().map_or_else(String::new, |trouble| format!("{trouble}. "));
                     Err(format!("{trouble}{e}. The take is kept as it was recorded, in {}", file.keep()))
                 }

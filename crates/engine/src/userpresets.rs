@@ -86,35 +86,41 @@ pub fn of(kind: PluginKind) -> Vec<String> {
     all().into_iter().filter(|(of, _)| *of == kind).map(|(_, name)| name).collect()
 }
 
-/// Whether a request with `roots` may list the user's presets: an unconfined one always may, a
-/// confined one only when its read roots include the preset folder.
-pub(crate) fn listable(roots: Option<&Roots>) -> bool {
-    match roots {
-        Some(roots) => folder().is_ok_and(|folder| roots.check(&folder, Access::Read).is_ok()),
-        None => true,
-    }
-}
-
-/// Every user preset a request with `roots` may list: none when the preset folder is outside its grants.
+/// The user's presets a request with `roots` may list: an unconfined one lists all of them; a confined one
+/// lists those in the kind folders its read roots cover, file by file.
 pub(crate) fn all_for(roots: Option<&Roots>) -> Vec<(PluginKind, String)> {
-    if listable(roots) { all() } else { Vec::new() }
+    let Some(roots) = roots else { return all() };
+    PluginKind::ALL.iter().flat_map(|kind| names_in(*kind, roots).into_iter().map(move |name| (*kind, name))).collect()
 }
 
-/// The user's preset of `kind` that `name` names, read from that kind's folder alone. A confined
-/// request uses this: it reads nothing of the folder beyond the one kind it asked for.
-fn find_in_kind(kind: PluginKind, name: &str) -> Option<String> {
-    let dir = folder().ok()?.join(kind.id());
+/// The names of the user's presets of `kind` that `roots` allow reading, sorted. Nothing is listed from a
+/// kind folder the grants do not cover, and a file is listed only when its own path is inside them: a link
+/// out of the grants is neither listed nor read.
+fn names_in(kind: PluginKind, roots: &Roots) -> Vec<String> {
+    let Ok(folder) = folder() else { return Vec::new() };
+    let dir = folder.join(kind.id());
+    if roots.check(&dir, Access::Read).is_err() {
+        return Vec::new();
+    }
     let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .ok()?
+        .into_iter()
+        .flatten()
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter(|path| roots.check(path, Access::Read).is_ok() && path.is_file())
         .filter_map(|path| Some(path.file_stem()?.to_str()?.to_string()))
-        .filter(|own| file(kind, own).is_ok())
+        .filter(|name| file(kind, name).is_ok())
         .take(MAX_LISTED)
         .collect();
-    names.sort_by_key(|own| own.to_lowercase());
-    names.into_iter().find(|own| own.eq_ignore_ascii_case(name.trim()))
+    names.sort_by_key(|name| name.to_lowercase());
+    names
+}
+
+/// The user's preset of `kind` that `name` names, as the grants allow it to be read: looked up in that kind's
+/// folder alone, never in the others.
+fn find_in_kind(kind: PluginKind, name: &str, roots: &Roots) -> Option<String> {
+    names_in(kind, roots).into_iter().find(|own| own.eq_ignore_ascii_case(name.trim()))
 }
 
 /// The user's preset of `kind` that `name` names, as it is spelled on disk.
@@ -243,15 +249,10 @@ fn take_files(plugin: &mut Plugin, saved: &Saved) {
 /// before it is opened, and the files it plays before the plugin takes them.
 pub(crate) fn load(plugin: &mut Plugin, name: &str, roots: Option<&Roots>) -> Result<()> {
     let kind = plugin.kind;
-    // A confined request lists the user's folder only when its read roots include the folder: the names
-    // it shows are then inside its grant. Otherwise it names the preset by its exact file name, and only
-    // when that file is inside the grant: an absent name and a denied one get the same answer.
+    // A confined request finds the preset among the names its grants allow in that kind's folder, file by
+    // file. An absent name and a denied one get the same answer.
     let own = match roots {
-        Some(roots) if !listable(Some(roots)) => match file(kind, name).ok().filter(|path| roots.check(path, Access::Read).is_ok() && path.is_file()) {
-            Some(_) => name.to_string(),
-            None => return Err(Error::NotFound(format!("{} has no preset '{name}' within the agent's file grants", kind.label()))),
-        },
-        Some(_) => match find_in_kind(kind, name) {
+        Some(roots) => match find_in_kind(kind, name, roots) {
             Some(own) => own,
             None => return Err(Error::NotFound(format!("{} has no preset '{name}' within the agent's file grants", kind.label()))),
         },
@@ -387,5 +388,29 @@ mod tests {
         run(&mut s, "preset.apply", json!({"name": "my kit"})).unwrap();
         assert_eq!(kit(&s), (vec!["kick.wav".to_string(), String::new(), String::new(), String::new(), "hat.wav".into()], 3.0));
         run(&mut s, "preset.delete", json!({"kind": "drum-pads", "name": "My Kit"})).unwrap();
+    }
+
+    /// A grant on one plugin's preset folder lists and finds that kind's presets, and no other kind's, even
+    /// though the folder of presets itself is outside the grant. A link out of that folder is not listed.
+    #[test]
+    fn a_grant_on_one_kind_folder_lists_and_finds_that_kind_only() {
+        crate::scope::isolate();
+        let dir = std::env::temp_dir().join(format!("loopcraft-kind-grant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        autosave::set_data_dir(dir.join("data"));
+        let kind_dir = folder().unwrap().join("pluck");
+        let mut owner = Session::default();
+        owner.execute("channel.add", &json!({"kind": "pluck"})).unwrap();
+        owner.execute("preset.save", &json!({"name": "Grantleaf"})).unwrap();
+        let roots = Roots::required(std::slice::from_ref(&kind_dir), std::slice::from_ref(&kind_dir)).unwrap();
+        let listed = all_for(Some(&roots));
+        assert!(listed.iter().any(|(kind, name)| *kind == PluginKind::Pluck && name == "Grantleaf"), "{listed:?}");
+        assert!(listed.iter().all(|(kind, _)| *kind == PluginKind::Pluck), "only the granted kind is listed");
+        let mut other = Plugin::new(PluginKind::Fm);
+        assert!(load(&mut other, "Grantleaf", Some(&roots)).is_err(), "another kind's folder is not read");
+        let mut again = Plugin::new(PluginKind::Pluck);
+        assert!(load(&mut again, "grantleaf", Some(&roots)).is_ok(), "the granted kind finds it in any case");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -386,6 +386,7 @@ pub fn velocity_of(port: &str) -> Velocity {
     with(|prefs| prefs.midi_velocity.get(port).cloned().unwrap_or_default())
 }
 
+/// Sets the velocity curve, amount or the rest of one MIDI port's velocity settings, then saves them.
 fn velocity(s: &mut Session, p: &Value) -> Result<Value> {
     let port = text(p, "port").ok_or_else(|| Error::BadParam("'port' (a MIDI input port's name) is required".into()))?;
     let mut prefs = s.prefs();
@@ -404,7 +405,8 @@ fn velocity(s: &mut Session, p: &Value) -> Result<Value> {
         velocity.amount = amount.as_f64().ok_or_else(|| Error::BadParam(format!("'amount' is 0–1, not {amount}")))?;
     }
     prefs.midi_velocity.insert(port.to_string(), velocity);
-    commit(s, prefs.clamped())
+    let prefs = s.clamp_prefs(prefs);
+    commit(s, prefs)
 }
 
 /// The keys a shortcut can end in, each by its one name: the names the desktop frontend gives its
@@ -654,6 +656,15 @@ fn reserved_shortcut(command: &Command, keys: &str) -> Option<&'static str> {
 }
 
 impl Prefs {
+    /// [`Prefs::clamped`], with the scripts' shortcuts left as they are: the clamp prunes them by
+    /// looking in the scripts folder, which a confined session's grants do not cover.
+    pub fn clamped_keeping_scripts(mut self) -> Self {
+        let scripts = std::mem::take(&mut self.script_shortcuts);
+        let mut out = self.clamped();
+        out.script_shortcuts = scripts;
+        out
+    }
+
     /// Every number brought into the range the app can honour: a hand-edited or hostile file (or
     /// command) cannot ask for a zero-frame buffer or a 90x interface.
     pub fn clamped(mut self) -> Self {
@@ -894,7 +905,7 @@ pub(crate) fn remember(s: &mut Session, path: &str) {
     // In full, so that it opens from wherever LoopCraft is started next.
     let path = std::path::absolute(path).map_or_else(|_| path.to_string(), |full| full.to_string_lossy().into_owned());
     prefs.recent_projects.insert(0, path);
-    let prefs = prefs.clamped();
+    let prefs = s.clamp_prefs(prefs);
     let _ = save(&prefs);
     store(Some(prefs));
 }
@@ -1037,7 +1048,7 @@ pub(crate) fn set(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let stored_scripts = confined.then(|| s.prefs().script_shortcuts);
     fields.extend(given.clone());
-    let mut prefs = serde_json::from_value::<Prefs>(merged).map_err(|e| Error::BadParam(e.to_string()))?.clamped();
+    let mut prefs = s.clamp_prefs(serde_json::from_value::<Prefs>(merged).map_err(|e| Error::BadParam(e.to_string()))?);
     if let Some(scripts) = stored_scripts {
         prefs.script_shortcuts = scripts;
     }
@@ -1130,6 +1141,11 @@ fn shortcut(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .map(|c| c.id)
         .collect();
+    // A confined session cannot see the scripts, so it takes no combination a script holds (and
+    // unbinds none): the refusal names nothing of the folder.
+    if s.read_roots.is_some() && scope.is_empty() && !grid && prefs.script_shortcuts.values().any(|keys| taken(keys)) {
+        return Err(Error::BadParam(format!("{wanted} is taken by something outside the agent's file grants: pick other keys")));
+    }
     let unbound_scripts: Vec<String> = prefs
         .script_shortcuts
         .iter()
@@ -1230,6 +1246,11 @@ impl Session {
         (self.mixer_slot(monitor, self.monitor_insert), self.mixer_slot(click, self.metronome_insert))
     }
 
+    /// Clamps preferences for this session: a confined one keeps the scripts' shortcuts unpruned.
+    pub(crate) fn clamp_prefs(&self, prefs: Prefs) -> Prefs {
+        if self.read_roots.is_some() { prefs.clamped_keeping_scripts() } else { prefs.clamped() }
+    }
+
     /// The preferences as they stand: the saved ones, with this session's theme and options.
     pub fn prefs(&self) -> Prefs {
         let saved = stored();
@@ -1260,7 +1281,7 @@ impl Session {
         // The renderer sends the MIDI notes and clock: it hears of the switches before it renders again,
         // and of another port, whose host opens it later: what the song plays from here waits for it.
         let (notes, sync) = (prefs.controllers.midi_output, prefs.controllers.midi_sync);
-        let prefs = prefs.clone().clamped();
+        let prefs = self.clamp_prefs(prefs.clone());
         let port = self.controllers.has_output_host && with(|old| old.midi_output_port != prefs.midi_output_port);
         self.with_renderer(|r| {
             r.set_midi_out(notes, sync);
@@ -1276,6 +1297,14 @@ impl Session {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A confined clamp leaves every script's shortcut as it is, found or not: the clamp that prunes
+    /// unknown scripts looks in the scripts folder, which the grants do not cover.
+    #[test]
+    fn a_confined_clamp_keeps_every_script_shortcut() {
+        let prefs = Prefs { script_shortcuts: [("no-such-script".to_string(), "Ctrl+Alt+Q".to_string())].into(), ..Prefs::default() };
+        assert_eq!(prefs.clone().clamped_keeping_scripts().script_shortcuts, prefs.script_shortcuts);
+    }
 
     /// Part of the one test below.
     fn shortcuts(s: &mut Session) {

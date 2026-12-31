@@ -83,15 +83,29 @@ fn check_write_with_ext(roots: &Roots, raw: &str, added_ext: Option<&str>) -> Re
     Ok(resolved)
 }
 
-/// Whether the command's `path` is a folder it writes into: stems, data, or a split export (the
-/// engine splits by `split`, anything but `single`). Such a path is checked as a folder, the write
-/// root itself included; a file path is checked as a file.
+/// Whether the command's `path` is a folder it writes into: an export whose effective split is not `single`
+/// and whose format is not MIDI (MIDI is one file). The engine takes the format and split from the parameters
+/// first and the command's own default after them, so the same is done here. `file.exportStems` defaults to
+/// channels; the other exports default to a single file. `file.exportData` always writes a folder.
 fn writes_into_folder(id: &str, params: &Value) -> bool {
-    match id {
-        "file.exportStems" | "file.exportData" => true,
-        "file.export" => params.get("split").and_then(Value::as_str).is_some_and(|split| !split.is_empty() && split != "single"),
-        _ => false,
+    if id == "file.exportData" {
+        return true;
     }
+    if !id.starts_with("file.export") || id == "file.exportMidi" {
+        return false;
+    }
+    let text = |key: &str| params.get(key).filter(|v| !v.is_null()).and_then(Value::as_str);
+    let format = text("format").unwrap_or_else(|| match id {
+        "file.exportFlac" => "flac",
+        "file.exportMp3" => "mp3",
+        "file.exportOgg" => "ogg",
+        _ => "wav",
+    });
+    if format.eq_ignore_ascii_case("midi") {
+        return false;
+    }
+    let default = if id == "file.exportStems" { "channels" } else { "single" };
+    text("split").unwrap_or(default) != "single"
 }
 
 /// Checks the destination of an export. The export replaces a link it is named and keeps the file the
@@ -99,15 +113,19 @@ fn writes_into_folder(id: &str, params: &Value) -> bool {
 /// file behind it would overwrite that file, and its extension would choose the format. Any other
 /// path is checked as [`check_write_with_ext`] checks it.
 fn check_export_path(roots: &Roots, raw: &str, added_ext: Option<&str>) -> Result<String, String> {
-    let link = std::fs::symlink_metadata(raw).is_ok_and(|meta| meta.file_type().is_symlink());
-    match (link, Path::new(raw).parent(), Path::new(raw).file_name()) {
-        (true, Some(folder), Some(name)) => {
-            let folder = check_path_str(roots, &folder.to_string_lossy(), Access::Write)?;
-            let path = Path::new(&folder).join(name);
-            path.to_str().map(str::to_string).ok_or_else(|| format!("{} is not valid Unicode", path.display()))
-        }
-        _ => check_write_with_ext(roots, raw, added_ext),
+    let path = Path::new(raw);
+    let (Some(folder), Some(name)) = (path.parent().filter(|f| !f.as_os_str().is_empty()), path.file_name()) else {
+        return check_write_with_ext(roots, raw, added_ext);
+    };
+    // The folder is checked before the name is looked at: nothing outside the grants is probed.
+    let folder = check_path_str(roots, &folder.to_string_lossy(), Access::Write)?;
+    let joined = Path::new(&folder).join(name);
+    if !std::fs::symlink_metadata(&joined).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return check_write_with_ext(roots, raw, added_ext);
     }
+    // A link is written through by some writers, so the file it points to must be inside the grants too.
+    check_path_str(roots, &joined.to_string_lossy(), Access::Write)?;
+    joined.to_str().map(str::to_string).ok_or_else(|| format!("{} is not valid Unicode", joined.display()))
 }
 
 /// Returns the extension an engine command appends when a write path omits one.
@@ -185,16 +203,26 @@ pub(crate) fn check_and_normalize(roots: &Roots, id: &str, params: &Value) -> Re
     // A template by name is read from the user's folder first, where a starter of the same name is
     // shadowed by it: an agent gets only the two built-in templates, which no folder can replace.
     if id == "file.newFromTemplate" {
-        // The engine reads `own` in more forms than a JSON boolean (1, "true"): any value but an absent,
-        // null or false one is refused here, so no spelling reaches the user's template folder.
-        let own = !matches!(params.get("own"), None | Some(Value::Null) | Some(Value::Bool(false)));
+        // The engine reads `own` as a flag (true, false, 1, 0, "true", "false"): one it reads as true, or
+        // one it cannot read, is refused here, so no spelling reaches the user's template folder.
+        let own = match params.get("own") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(Value::Number(n)) => n.as_f64() != Some(0.0),
+            Some(Value::String(text)) => match text.as_str() {
+                "1" => true,
+                "0" => false,
+                other => other.parse().unwrap_or(true),
+            },
+            Some(_) => true,
+        };
         let name = match params.get("template") {
             None => "empty",
             Some(Value::String(name)) => name.as_str(),
             Some(_) => "",
         };
-        if own || !matches!(name, "basic" | "empty") {
-            return Err("An agent can start only the built-in 'basic' or 'empty' project; the user's and starter templates are outside its grants.".into());
+        if own || !(matches!(name, "basic" | "empty") || loopcraft_engine::templates::starts_confined(name)) {
+            return Err("An agent can start only the built-in 'basic' or 'empty' project, or a built-in starter that does not record; the user's templates are outside its grants.".into());
         }
     }
 
@@ -316,6 +344,8 @@ pub(crate) fn check_and_normalize(roots: &Roots, id: &str, params: &Value) -> Re
             Some((key, access)) => {
                 if let Some(val) = params.get(key).filter(|v| !v.is_null()) {
                     let raw = val.as_str().ok_or_else(|| format!("'{key}' must be a string"))?;
+                    // The engine stores a plugin folder trimmed, so the path checked here is the trimmed one.
+                    let raw = if id == "plugin.addFolder" { raw.trim() } else { raw };
                     let checked = match access {
                         Access::Write if writes_into_folder(id, params) => check_path_str(roots, raw, Access::Write)?,
                         Access::Write if id.starts_with("file.export") => check_export_path(roots, raw, added_extension(id))?,
@@ -675,6 +705,16 @@ mod tests {
     }
 
     /// Verifies headless confinement closes `file.recent`, `file.open` on `.zip`, `file.exportZip`,
+    /// A padded plugin folder is checked as the engine stores it (trimmed): a padded path outside the
+    /// read grants is refused, where the untrimmed spelling would have read as a relative one.
+    #[test]
+    fn a_padded_plugin_folder_is_checked_as_stored() {
+        let (dir, read, _write, other, roots) = temp_roots("padded-plugin");
+        assert!(check(&roots, "plugin.addFolder", &json!({"path": format!("  {}", read.to_string_lossy())})).is_ok());
+        assert!(check(&roots, "plugin.addFolder", &json!({"path": format!("  {}", other.to_string_lossy())})).is_err(), "outside the grants once trimmed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Listing the user's templates and by-name template reads that reach the user's own folders are
     /// refused for an agent: those folders are not inside any grant. `preset.list` passes here; the
     /// engine lists the user's presets only when the read roots include their folder.
@@ -687,6 +727,9 @@ mod tests {
         assert!(check(&roots, "file.newFromTemplate", &json!({"template": "recording-session"})).is_err());
         assert!(check(&roots, "file.newFromTemplate", &json!({"template": "basic"})).is_ok());
         assert!(check(&roots, "file.newFromTemplate", &json!({"template": "empty"})).is_ok());
+        assert!(check(&roots, "file.newFromTemplate", &json!({"template": "synth-sketch"})).is_ok(), "a starter that does not record is built in");
+        assert!(check(&roots, "file.newFromTemplate", &json!({"own": 0, "template": "basic"})).is_ok(), "own 0 is false, as the engine reads it");
+        assert!(check(&roots, "file.newFromTemplate", &json!({"own": "0", "template": "basic"})).is_ok(), "own \"0\" is false too");
         assert!(check(&roots, "file.newFromTemplate", &json!({"own": true, "template": "basic"})).is_err());
         // The same choice spelled as the engine reads it (1, "true"), and a template that is not a name.
         assert!(check(&roots, "file.newFromTemplate", &json!({"own": 1, "template": "basic"})).is_err());
@@ -711,6 +754,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A link out of the grants is refused for every export that writes through it: the file it points to is
+    /// where the bytes would go, so that file must be inside the write roots too.
+    #[cfg(unix)]
+    #[test]
+    fn an_export_through_a_link_to_outside_the_grants_is_refused() {
+        let (dir, _read, write, other, roots) = temp_roots("export-link-out");
+        let target = other.join("elsewhere.wav");
+        std::fs::write(&target, b"kept").unwrap();
+        let link = write.join("out.mid");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for id in ["file.export", "file.exportMidi"] {
+            assert!(check_and_normalize(&roots, id, &json!({"path": link.to_string_lossy()})).is_err(), "{id}");
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), b"kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A folder export may name the write root itself: stems, data and split exports write into that
     /// folder. A file export to the same path is still refused, as a write folder is not a file.
     #[test]
@@ -722,6 +782,11 @@ mod tests {
         assert!(check(&roots, "file.export", &json!({"path": folder, "split": "tracks"})).is_ok());
         assert!(check(&roots, "file.export", &json!({"path": folder})).is_err(), "a single file is not the folder");
         assert!(check(&roots, "file.export", &json!({"path": folder, "split": "single"})).is_err());
+        // The effective split and format decide: a split MP3 export is a folder, a stems export split as a
+        // single file is a file, and a MIDI file is one file whatever its split says.
+        assert!(check(&roots, "file.exportMp3", &json!({"path": folder, "split": "channels"})).is_ok());
+        assert!(check(&roots, "file.exportStems", &json!({"path": folder, "split": "single"})).is_err(), "a single file is not the folder");
+        assert!(check(&roots, "file.export", &json!({"path": folder, "format": "midi", "split": "tracks"})).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

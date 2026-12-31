@@ -192,7 +192,7 @@ fn render_pattern(s: &mut Session, p: &Value, id: &'static str, replace: bool, m
         let tail = num(p, "tail").unwrap_or(2.0).clamp(0.0, 60.0) as f32;
         let seconds = loopcraft_audio::ticks_to_secs(&s.project, s.project.pattern_len(pattern));
         crate::package::check_length(s, seconds, sample_rate)?;
-        let mut project = (*s.project).clone();
+        let mut project = s.hearable(&s.project);
         // Only the render's copy: the audio plays through the master track again.
         if let Some(master) = project.mixer.first_mut() {
             level(master);
@@ -308,7 +308,7 @@ fn bounce(s: &mut Session, p: &Value, id: &'static str, label: String, chosen: &
         let sample_rate = rate(p);
         let seconds = loopcraft_audio::song_secs(&s.project, f64::from(end)) - loopcraft_audio::song_secs(&s.project, f64::from(start));
         crate::package::check_length(s, seconds + f64::from(tail(p)), sample_rate)?;
-        let mut project = (*s.project).clone();
+        let mut project = s.hearable(&s.project);
         // Only the chosen clips sound; automation plays on as it does in the song.
         project.clips.retain(|clip| !sounds(clip) || chosen.contains(clip));
         for (i, insert) in project.mixer.iter_mut().enumerate() {
@@ -519,8 +519,15 @@ fn render_tracks(s: &mut Session, p: &Value) -> Result<Value> {
                 jobs::Part { insert: Some(insert), file, ..Default::default() }
             })
             .collect();
-        let source =
-            Source { project: (*s.project).clone(), bank: s.bank(), sample_rate: o.sample_rate, mode: PlayMode::Song, span: Some(None), tail: o.tail, seconds };
+        let source = Source {
+            project: s.hearable(&s.project),
+            bank: s.bank(),
+            sample_rate: o.sample_rate,
+            mode: PlayMode::Song,
+            span: Some(None),
+            tail: o.tail,
+            seconds,
+        };
         Ok(RenderJob::recordings(source, o, parts, dir.to_string_lossy().into_owned(), place, s.render_limit))
     })?;
     let Some(recordings) = made.recordings else { return Ok(made.value) };

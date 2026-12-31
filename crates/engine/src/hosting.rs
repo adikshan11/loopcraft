@@ -163,14 +163,19 @@ fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(scan_state())
 }
 
+/// Lists the folders plugins are looked for in, and adds (checked as stored) or removes one.
 fn folders(s: &mut Session, p: &Value) -> Result<Value> {
     let mut folders = s.prefs().workspace.plugin_folders;
     if let Some(add) = crate::commands::text(p, "add").map(str::trim).filter(|f| !f.is_empty()) {
-        if !std::path::Path::new(add).is_dir() {
+        // The folder is checked as it will be stored: trimmed, and resolved where a session's grants apply,
+        // before anything probes it. A confined session probes only folders its read grants cover.
+        let effective = s.check_read(std::path::Path::new(add))?;
+        if !effective.is_dir() {
             return Err(Error::BadParam(format!("{add} is no folder")));
         }
-        if !folders.iter().any(|f| f == add) {
-            folders.push(add.to_string());
+        let effective = effective.to_string_lossy().into_owned();
+        if !folders.iter().any(|f| *f == effective) {
+            folders.push(effective);
         }
     }
     if let Some(remove) = crate::commands::text(p, "remove") {
@@ -182,7 +187,8 @@ fn folders(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Adds the folder `path` to the ones plugins are looked for in, and looks again only once it is added.
 fn add_folder(s: &mut Session, p: &Value) -> Result<Value> {
-    let path = crate::commands::text(p, "path").ok_or_else(|| Error::BadParam("'path' is required".into()))?;
+    // Trimmed here as `folders` trims it, so the path checked by the caller is the one that is stored.
+    let path = crate::commands::text(p, "path").map(str::trim).filter(|f| !f.is_empty()).ok_or_else(|| Error::BadParam("'path' is required".into()))?;
     let added = crate::bounce::sub(s, "plugin.folders", &json!({"add": path}))?;
     // A build with nothing to look with keeps the folder and reports that it did not look.
     let rescanning = crate::bounce::sub(s, "plugin.rescan", &json!({})).is_ok();
@@ -407,6 +413,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Every renderer's copy of a confined session's project leaves out the plugin its read grants do not cover,
+    /// and the project keeps it: the offline renders, the export and the audio editor's effects take theirs
+    /// from the same gate as the realtime renderer.
+    #[test]
+    fn every_renderer_copy_leaves_out_a_plugin_outside_the_read_grants() {
+        crate::scope::isolate();
+        let dir = std::env::temp_dir().join(format!("loopcraft-hearable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+        let mut s = Session::default().with_read_roots(roots);
+        let outside = std::env::temp_dir().join("elsewhere-hearable").join("maker.clap");
+        let hosted = Hosted { path: outside.to_string_lossy().into(), id: "synth".into(), name: "SYNTH".into(), uid: 11, ..Hosted::default() };
+        s.edit().channels[0].plugin = Plugin::of_hosted(hosted, true);
+        assert_eq!(s.hearable(&s.project).hosted().count(), 0, "the renderer's copy has no such plugin");
+        assert_eq!(s.project.hosted().count(), 1, "the project keeps it");
+        let mut slot = EffectSlot::default();
+        slot.plugin = s.project.channels[0].plugin.clone();
+        s.hearable_plugin(&mut slot.plugin);
+        assert!(slot.plugin.hosted.is_none(), "an effect's copy is left out the same way");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_state_goes_only_to_the_same_plugin() {
         let playing = |path: &str, state: &str| {
@@ -443,6 +472,7 @@ mod tests {
     }
 
     #[test]
+    /// Favourites lead the list, hidden plugins are not offered, and the folders stay as they were kept.
     fn favourites_come_first_hidden_plugins_are_not_offered_and_folders_are_kept() {
         install();
         let mut s = Session::default();
@@ -463,6 +493,8 @@ mod tests {
         let folder = dir.to_string_lossy().into_owned();
         assert_eq!(s.execute("plugin.folders", &json!({"add": folder})).unwrap()["folders"], json!([folder]));
         assert!(s.execute("plugin.folders", &json!({"add": dir.join("nope").to_string_lossy()})).is_err(), "only a folder that is there");
+        // Padded, it is probed and stored as the trimmed folder, the one the desktop scan reads.
+        assert_eq!(s.execute("plugin.folders", &json!({"add": format!("  {folder} ")})).unwrap()["folders"], json!([folder]));
         assert_eq!(s.execute("plugin.folders", &json!({"remove": folder})).unwrap()["folders"], json!([]));
         // Adding a folder that is not there fails before any look and keeps the list as it was.
         assert!(s.execute("plugin.addFolder", &json!({"path": dir.join("nope").to_string_lossy()})).is_err());

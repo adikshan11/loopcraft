@@ -687,7 +687,11 @@ fn effect(
     (from, to): (usize, usize),
 ) -> Result<std::result::Result<(String, Op), Value>> {
     let version = s.editing.work.as_ref().filter(|w| holds(w, s, i, pad)).map_or(0, |w| w.version);
-    let (slots, name) = effect_slots(s, p)?;
+    let (mut slots, name) = effect_slots(s, p)?;
+    // (Each slot's plugin is the one a renderer may load: a confined session's unreadable plugin is not.)
+    for slot in &mut slots {
+        s.hearable_plugin(&mut slot.plugin);
+    }
     let mut asked = p.clone();
     if p.get("job").is_none() {
         if from == to {

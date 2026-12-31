@@ -289,6 +289,9 @@ fn find_files(query: &str, limit: usize, read_roots: Option<&craft_mcp::roots::R
         if allowed(&dir) {
             push(&mut queue, 0, dir);
         } else if let Some(roots) = read_roots
+            // A folder that cannot hold a root lexically is not resolved at all: an unrelated denied folder
+            // (a network path, say) costs no lookup. Only the folders that may hold one are resolved.
+            && std::path::absolute(&dir).is_ok_and(|lexical| roots.read().iter().any(|root| root.starts_with(&lexical)))
             // Compared in canonical form on both sides: the roots are canonical, and a folder given relative,
             // or with another spelling of its path (a Windows extended-length prefix), still holds them.
             // Nothing is listed here, only the folder's own path is resolved.

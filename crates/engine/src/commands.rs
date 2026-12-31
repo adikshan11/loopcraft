@@ -399,7 +399,11 @@ pub(crate) fn as_flag(value: &Value) -> Option<bool> {
             Some(0.0) => Some(false),
             _ => None,
         },
-        Value::String(s) => s.parse().ok(),
+        Value::String(s) => match s.as_str() {
+            "1" => Some(true),
+            "0" => Some(false),
+            other => other.parse().ok(),
+        },
         _ => None,
     }
 }
@@ -1443,10 +1447,11 @@ fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
     let said = |warnings: Vec<String>| if warnings.is_empty() { Value::Null } else { json!({"warnings": warnings}) };
     let name = text(p, "template").unwrap_or("empty");
     let own = flag(p, "own")? == Some(true);
-    // A confined session starts only the two built-in projects: the user's templates (and starters that
-    // a folder of theirs can shadow) are read from folders its grants do not cover.
-    if s.read_roots.is_some() && (own || !matches!(name, "basic" | "empty")) {
-        return Err(Error::BadParam("a confined session starts only the built-in 'basic' or 'empty' project".into()));
+    // A confined session starts the two built-in projects and the built-in starters that do not record. The
+    // user's templates are read from a folder its grants do not cover, so it never looks for one by name.
+    let confined = s.read_roots.is_some();
+    if confined && (own || !(matches!(name, "basic" | "empty") || templates::starts_confined(name))) {
+        return Err(Error::BadParam("a confined session starts only the built-in 'basic' or 'empty' project, or a starter that does not record".into()));
     }
     // A template of the user's, as File ▸ New from template lists them: whatever its name, never a built-in one.
     if own {
@@ -1460,7 +1465,7 @@ fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
         "basic" => prefs::new_project(),
         "empty" => Project { channels: Vec::new(), ..prefs::new_project() },
         // One of the user's own wins over a starter of the same name.
-        other => match (crate::bounce::template(other), templates::find(other)) {
+        other => match (if confined { None } else { crate::bounce::template(other) }, templates::find(other)) {
             (Some(own), _) => own,
             (None, Some(starter)) => {
                 templates::start(s, starter);

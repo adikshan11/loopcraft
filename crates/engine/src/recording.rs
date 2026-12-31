@@ -1249,8 +1249,11 @@ mod tests {
         let project = s.project.clone();
         let (song, selected) = (s.song_mode, (s.pattern, s.channel, s.insert));
         let history = s.history();
+        // The playhead is where the agent left it: the switch to Song moves it to the start, and a refusal keeps it.
+        s.execute("transport.seek", &json!({"tick": 480})).unwrap();
         assert!(s.execute("tools.recordAudio", &json!({})).is_err(), "a take outside the write folders is refused");
         assert!(!s.record_audio && !s.live.armed, "audio recording and Record are as they were");
+        assert_eq!(s.live.start, 480.0, "the playhead is where it was");
         assert_eq!(s.song_mode, song, "the song mode is as it was: one-click recording switches it to Song");
         assert_eq!((s.pattern, s.channel, s.insert), selected, "the selection is as it was");
         assert_eq!(s.history(), history, "the undo history is as it was");

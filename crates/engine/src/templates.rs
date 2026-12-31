@@ -70,13 +70,19 @@ pub(crate) fn start(s: &mut Session, template: &Template) {
     s.record_audio |= template.record_audio;
 }
 
-/// Starts the built-in template `id`. A confined session starts none: a starter may record, and is outside its grants.
+/// Whether a confined session may start the built-in starter `name`: one that needs no folder of the
+/// user's and does not start a take (a recording starter would replace the project and start Record).
+pub fn starts_confined(name: &str) -> bool {
+    find(name).is_some_and(|template| !template.record_audio)
+}
+
+/// Starts the built-in template `id`.
 fn open(s: &mut Session, id: &str) -> Result<Value> {
     let template = find(id).ok_or_else(|| Error::NotFound(format!("template '{id}'")))?;
-    // Refused before anything changes: a confined session starts only the built-in 'basic' or 'empty'
-    // project, and a starter that records would start a take with the project, history and path replaced.
-    if s.read_roots.is_some() {
-        return Err(Error::BadParam(format!("a confined session cannot start the '{}' template", template.title)));
+    // Refused before anything changes: a confined session starts the built-in starters that do not record
+    // (and 'basic' or 'empty'), since a recording one would start a take with the project, history and path replaced.
+    if s.read_roots.is_some() && !starts_confined(id) {
+        return Err(Error::BadParam(format!("a confined session cannot start the '{}' template: it records", template.title)));
     }
     start(s, template);
     Ok(Value::Null)
@@ -220,6 +226,22 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A confined session starts a starter that does not record, and no recording one, nor a user's template
+    /// by any spelling of `own`: the grants cover neither the folder of the user's templates nor a take.
+    #[test]
+    fn a_confined_session_starts_a_quiet_starter_only() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-confined-starters-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+        let mut s = Session::default().with_read_roots(roots);
+        let quiet = TEMPLATES.iter().find(|t| !t.record_audio).unwrap();
+        let recording = TEMPLATES.iter().find(|t| t.record_audio).unwrap();
+        assert!(s.execute("file.newFromTemplate", &json!({"template": quiet.id})).is_ok(), "a starter that does not record starts");
+        assert!(s.execute("file.newFromTemplate", &json!({"template": recording.id})).is_err(), "one that records is refused");
+        assert!(s.execute("file.newFromTemplate", &json!({"template": quiet.id, "own": "1"})).is_err(), "own is refused in any spelling");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn every_starter_template_is_sound_routed_and_renders() {

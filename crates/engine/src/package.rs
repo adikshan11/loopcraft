@@ -377,7 +377,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, format: Format, split: Split) -
     check_length(s, seconds, o.sample_rate)?;
     let label = format!("Export {}", Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path));
     let made = jobs::run(s, p, label, None, |s| {
-        let mut project = (*s.project).clone();
+        let mut project = s.hearable(&s.project);
         if !o.insert_fx {
             // Only the render's copy: the master's own effects are `master_fx`'s to leave out.
             project.mixer.iter_mut().skip(1).for_each(|insert| insert.effects.clear());
