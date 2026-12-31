@@ -1277,6 +1277,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A track state brings its impulse response into a fresh session.
     #[test]
     fn a_track_state_brings_its_impulse_response_into_a_fresh_session() {
         use loopcraft_audiofile::{WavFormat, encode_wav};

@@ -728,6 +728,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A convolution reverb echoes its impulse response file, which a package carries.
     #[test]
     fn a_convolution_reverb_echoes_its_impulse_response_file_which_packages_carry() {
         let dir = temp("impulse");
@@ -1512,6 +1513,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Playlist markers become cue points of a WAV file when asked.
     #[test]
     fn playlist_markers_become_cue_points_of_a_wav_file_when_asked() {
         let (mut s, dir) = demo();
@@ -1546,6 +1548,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Cue points sit where skips, jumps and stops take the song.
     #[test]
     fn cue_points_sit_where_skips_jumps_and_stops_take_the_song() {
         let (mut s, dir) = demo();
@@ -1616,6 +1619,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// WAV channels keep both sides, mix them, or keep one in mixes and stems.
     #[test]
     fn wav_channels_keep_both_sides_mix_them_or_keep_one_in_mixes_and_stems() {
         let dir = temp("channels");
@@ -1712,6 +1716,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Stems add up to the mix.
     #[test]
     fn stems_add_up_to_the_mix() {
         let (mut s, dir) = demo();
@@ -1767,6 +1772,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Playlist track stems line up, and part lanes that share a channel stay apart.
     #[test]
     fn playlist_track_stems_line_up_and_part_lanes_that_share_a_channel() {
         let (mut s, dir) = demo();

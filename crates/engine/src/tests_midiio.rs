@@ -2720,6 +2720,7 @@ fn an_as_heard_layer_left_no_room_by_its_parents_arpeggio_starts_nothing_at_a_cu
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// An as-heard layered arpeggio that plays off the keyboard stays silent through a cut.
 #[test]
 fn an_as_heard_layered_arpeggio_that_plays_off_the_keyboard_stays_silent_through_a_cut() {
     let dir = folder("cut-layer-off-keys");

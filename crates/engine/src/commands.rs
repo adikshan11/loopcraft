@@ -531,6 +531,7 @@ pub(crate) fn insert_mut<'a>(s: &'a mut Session, p: &Value) -> Result<&'a mut In
 
 // ---- file ----
 
+/// `file.new`: replaces the open project with a new one built from the preferences. Refused with an error while a take is open or armed in a confined session.
 fn file_new(s: &mut Session, _: &Value) -> Result<Value> {
     s.replace_project(prefs::new_project(), None)?;
     Ok(Value::Null)
@@ -540,6 +541,7 @@ pub(crate) fn path_of(p: &Value) -> Result<&str> {
     text(p, "path").filter(|p| !p.is_empty()).ok_or_else(|| Error::BadParam("'path' is required".into()))
 }
 
+/// `file.open`: opens the project at `path`, or a zipped package as an untitled project. Refused with an error while a take is open or armed in a confined session, before the recent list changes.
 fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
     // A package opens as File ▸ Open zipped loop package does: untitled, so not a recent project.

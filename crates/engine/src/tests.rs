@@ -1004,6 +1004,7 @@ fn a_soundfont_file_loads_and_plays_its_zones_in_tune() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Note commands that change nothing leave no undo step and no unsaved work.
 #[test]
 fn note_commands_that_change_nothing_leave_no_undo_step_and_no_unsaved_work() {
     let mut s = Session::default();

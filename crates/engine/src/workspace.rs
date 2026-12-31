@@ -847,6 +847,7 @@ fn write_project_with(fs: &Replacing, path: &str, json: &[u8], backup: bool) -> 
     Ok(out)
 }
 
+/// Restores the backup named `name` (a file name in the backup folder) as the open project.
 fn restore(s: &mut Session, p: &Value) -> Result<Value> {
     // A name, never a path: nothing outside the backup folder is opened.
     let name = text(p, "name").filter(|name| is_backup_name(name));

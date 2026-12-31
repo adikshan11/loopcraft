@@ -1759,6 +1759,7 @@ pub(crate) fn import_midi(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(done)
 }
 
+/// Imports the MIDI file at `path` as channels, into a new project (which replaces the open one) or into the project as it is.
 fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
     let (mut smf, order) = load_in_order(path)?;
     let name = stem(path);
