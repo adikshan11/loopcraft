@@ -453,10 +453,8 @@ fn arm(s: &mut Session, p: &Value) -> Result<Value> {
     // folders the last confined command that ran during playback was granted (`playback_grants`), however it was reached.
     let marker = flag(p, "marker")?.unwrap_or(false);
     s.live.armed = next;
-    if marker && next && !was {
-        if let Some(folders) = s.playback_grants.clone() {
-            s.pin_record_roots(&folders)?;
-        }
+    if let Some(folders) = s.playback_grants.clone().filter(|_| marker && next && !was) {
+        s.pin_record_roots(&folders)?;
     }
     if s.live.armed && !was && play && !s.with_renderer(|r| r.playing) {
         // The renderer hears that Record is armed before it starts, so a count-in or a wait happens.

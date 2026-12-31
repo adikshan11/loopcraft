@@ -1531,9 +1531,8 @@ mod tests {
             json!([{ "plugin": serde_json::to_value(Plugin::of_hosted(hosted, false)).unwrap(), "enabled": true, "mix": 1.0, "smart_disable": false }]);
         let path = dir.join("knobs.loopmix");
         std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
-        let mut s = Session::default();
-        s.read_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
-        s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+        let roots = || Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+        let mut s = Session { read_roots: roots(), write_roots: roots(), ..Session::default() };
         let loaded = s.execute("mixer.loadState", &json!({"insert": 1, "path": path.to_str().unwrap()}));
         assert!(loaded.is_ok(), "a confined mixer load inside the read roots succeeds: {loaded:?}");
         assert_eq!(s.project.mixer[1].effects.len(), 1, "the effect is on the track");
