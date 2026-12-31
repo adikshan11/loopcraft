@@ -347,7 +347,7 @@ impl Hosts {
             // The loader is given only an absolute file: a bare or relative name would be searched for on the system's library
             // path. The engine settles every path when it comes in, so this refusal is the last line for a path it missed.
             if !std::path::Path::new(&entry.path).is_absolute() {
-                hosts.failed.insert(entry.uid, (identity, "its file path is not absolute: the plugin is not loaded".to_string())).map(drop);
+                hosts.failed.insert(entry.uid, (identity, "its file path is not absolute: the plugin is not loaded".to_string()));
                 continue;
             }
             let loaded = LOADER.get().ok_or_else(|| "this build of LoopCraft does not load installed plugins".to_string());
