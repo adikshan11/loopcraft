@@ -444,8 +444,10 @@ mod tests {
             ("audio.op", json!({"op": "effect", "kind": "reverb", "preset": "Mine"})),
             ("audio.apply", json!({"op": "effect", "kind": "reverb", "preset": "Mine"})),
         ] {
+            // A preset whose file the grants do not cover is answered as one that does not exist, the same
+            // answer an absent name gets, so the refusal does not reveal that the file is there.
             let refused = run(&mut elsewhere, command, params).unwrap_err();
-            assert!(refused.contains("outside"), "{command}, the preset file: {refused}");
+            assert!(refused.contains("within the agent's file grants"), "{command}, the preset file: {refused}");
         }
         run(&mut elsewhere, "mixer.addEffect", json!({"insert": 1, "kind": "delay", "preset": "Slapback"})).unwrap();
 
@@ -910,7 +912,8 @@ mod tests {
         let first_name = first["matches"][0]["name"].as_str().unwrap();
         assert_eq!(first_name, "depth_shallow.wav", "{first}");
 
-        // 6. audio.batch skips symlinked input files and dangling symlink outputs.
+        // 6. audio.batch never lists a symlinked input that points outside the read grants, and a dangling
+        // symlink at an output name counts as taken: the file takes the next free name inside the write root.
         #[cfg(unix)]
         {
             let batch_in = read.join("batch_in");
@@ -923,7 +926,10 @@ mod tests {
             std::os::unix::fs::symlink(&dangling_target, batch_out.join("real.wav")).unwrap();
             let done = s.execute("audio.batch", &json!({"folder": batch_in, "out": batch_out, "ops": ["reverse"]})).unwrap();
             assert_eq!(done["files"].as_array().unwrap().len(), 1, "{done}");
-            assert_eq!(done["skipped"].as_array().unwrap().len(), 1, "{done}");
+            // The link to outside the grants is not probed, so it is not even a skipped entry.
+            assert_eq!(done["skipped"].as_array().unwrap().len(), 0, "{done}");
+            let written = done["files"][0].as_str().unwrap();
+            assert!(written.starts_with(batch_out.to_str().unwrap()) && written.ends_with("real 2.wav"), "{done}");
             assert!(!dangling_target.exists(), "dangling symlink was written through");
         }
 
