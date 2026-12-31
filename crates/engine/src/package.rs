@@ -481,7 +481,7 @@ fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     // What the plugins' own editors changed since they loaded, as Save keeps it, in a copy: the
     // open project is not edited (no undo step, no unsaved work).
     let mut project = (*s.project).clone();
-    let (_, too_large) = s.with_renderer(|r| r.hosts()).store_or_name(&mut project);
+    let (_, too_large) = crate::hosting::store_heard(s, &mut project);
     let mut entries: Vec<(String, Vec<u8>)> = vec![(PROJECT_ENTRY.to_string(), Vec::new())];
     // original path → packaged name: a sample several channels share is packed once.
     let mut packed = std::collections::HashMap::<String, String>::new();

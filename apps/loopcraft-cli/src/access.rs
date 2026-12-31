@@ -52,9 +52,10 @@ impl Backend for Scoped {
     }
 }
 
-/// Checks `params` for command `id` against `roots` without modifying them.
-pub(crate) fn check(roots: &Roots, id: &str, params: &Value) -> Result<(), String> {
-    check_and_normalize(roots, id, params).map(|_| ())
+/// Checks `params` for command `id` against `roots` and answers the checked parameters, which the command runs with
+/// (its relative paths resolved; the rest unchanged).
+pub(crate) fn check(roots: &Roots, id: &str, params: &Value) -> Result<Value, String> {
+    check_and_normalize(roots, id, params)
 }
 
 /// Checks a path string against `roots` for `access` and returns its resolved Unicode form.
@@ -445,6 +446,30 @@ mod tests {
             self.calls.lock().unwrap().push((method.to_string(), params.clone()));
             Ok(json!({}))
         }
+    }
+
+    /// A headless settings change stores the paths the grants resolve, not the ones the request named: the command
+    /// runs on the checked parameters, so a folder reached through a link is stored as its target.
+    #[cfg(unix)]
+    #[test]
+    fn headless_settings_store_the_checked_paths() {
+        let (dir, read, _write, _other, roots) = temp_roots("headless-settings");
+        // The preferences the setting saves go to the test's own folder, never the user's.
+        loopcraft_engine::autosave::set_data_dir(dir.join("data"));
+        let real = read.join("kit");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = read.join("kit-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let guard = roots.clone();
+        let mut s = Session::default()
+            .with_read_roots(roots.clone())
+            .with_write_roots(roots.clone())
+            .with_command_guard(move |id, params| check(&guard, id, params).map_err(loopcraft_engine::Error::BadParam));
+        s.execute("options.set", &json!({"plugin_folders": [link]})).unwrap();
+        let target = std::fs::canonicalize(&real).unwrap();
+        let stored = json!(loopcraft_engine::prefs::stored());
+        assert_eq!(stored["plugin_folders"], json!([target.to_str().unwrap()]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Verifies that named presets are held to the read roots in both bridged and headless modes.

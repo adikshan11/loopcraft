@@ -267,7 +267,10 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
 /// `kept` (the copy, the file) has the ones it was last saved with.
 pub(crate) fn copied(s: &Session, plugin: &mut Plugin, kept: &str) -> Option<String> {
     let hosted = plugin.hosted.as_mut()?;
-    let unkept = s.with_renderer(|r| r.hosts()).keep(hosted).err();
+    let mut loaded = hosted.clone();
+    s.resolve_hosted(&mut loaded);
+    let unkept = s.with_renderer(|r| r.hosts()).keep(&mut loaded).err();
+    hosted.state = loaded.state;
     hosted.uid = 0;
     unkept.map(|why| unkept_warning(&hosted.name, why, kept))
 }
@@ -279,13 +282,32 @@ pub(crate) fn store_states(s: &mut Session) -> Vec<(u64, Unkept)> {
     if s.project.hosted().next().is_none() {
         return Vec::new();
     }
-    let hosts = s.with_renderer(|r| r.hosts());
     let mut project = (*s.project).clone();
-    let (changed, too_large) = hosts.store_or_name(&mut project);
+    let (changed, too_large) = store_heard(s, &mut project);
     if changed > 0 {
         s.project = Arc::new(project);
     }
     too_large
+}
+
+/// Writes the state each loaded copy has into `project`, a copy of the open project: a copy is matched with the entry
+/// it was loaded for, by the file the grants resolve (see `Session::resolve_hosted`), and the entry keeps its stored
+/// path. Answers how many entries changed, and the copies whose state was not kept.
+pub(crate) fn store_heard(s: &Session, project: &mut Project) -> (usize, Vec<(u64, Unkept)>) {
+    let hosts = s.with_renderer(|r| r.hosts());
+    let (mut changed, mut too_large) = (0, Vec::new());
+    for entry in project.hosted_mut() {
+        let mut loaded = entry.clone();
+        s.resolve_hosted(&mut loaded);
+        match hosts.keep(&mut loaded) {
+            Ok(kept) => {
+                changed += usize::from(kept);
+                entry.state = loaded.state;
+            }
+            Err(why) => too_large.push((entry.uid, why)),
+        }
+    }
+    (changed, too_large)
 }
 
 /// A warning for each plugin of `project` among `unkept`, whose state is more than a project keeps
@@ -319,8 +341,11 @@ pub(crate) fn let_go(s: &mut Session, left: &Project, step: Option<&mut Arc<Proj
     let mut gone: Vec<Hosted> = left.hosted().filter(removed).cloned().collect();
     let kept = if step.is_some() { "undo step" } else { "script's start" };
     for hosted in &mut gone {
-        if let Err(why) = hosts.keep(hosted) {
-            s.unkept.push(unkept_warning(&hosted.name, why, kept));
+        let mut loaded = hosted.clone();
+        s.resolve_hosted(&mut loaded);
+        match hosts.keep(&mut loaded) {
+            Ok(_) => hosted.state = loaded.state,
+            Err(why) => s.unkept.push(unkept_warning(&hosted.name, why, kept)),
         }
     }
     for to in step.into_iter().chain(&mut s.scripts.bases) {
@@ -353,7 +378,7 @@ fn carry<'a, I: Iterator<Item = &'a Hosted>>(from: impl Fn() -> I, to: &mut Arc<
 /// the settings the project had.
 pub(crate) fn carry_removed(s: &Session, kept: &Project, to: &mut Arc<Project>) {
     let hosts = s.with_renderer(|r| r.hosts());
-    let gone = |h: &&Hosted| !s.project.hosted().any(|l| l.uid == h.uid) || !hosts.plays(h);
+    let gone = |h: &&Hosted| !s.project.hosted().any(|l| l.uid == h.uid) || !s.loaded_as(&hosts, h);
     carry(|| kept.hosted().filter(gone), to);
 }
 

@@ -1269,6 +1269,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A refused redo leaves a project that was saved as it was: the step it refused does not mark it unsaved.
+    #[test]
+    fn a_refused_redo_leaves_a_saved_project_saved() {
+        let (mut s, dir) = session("refused-redo-saved");
+        let inside = dir.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
+        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.dirty = false;
+        s.execute("transport.play", &json!({})).unwrap();
+        s.record_audio = true;
+        let read = craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+        s.read_roots = Some(read);
+        assert!(s.execute("edit.redo", &json!({})).is_err(), "the restored take has no write folder");
+        assert!(!s.dirty, "the refused redo did not mark the saved project unsaved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A loop change during unarmed song playback with audio recording on can bring a record marker outside the
+    /// loop into reach, which starts a take: its folders are pinned, so folders the write grants do not cover refuse it.
+    #[test]
+    fn a_loop_change_that_reaches_a_record_marker_is_a_take_start() {
+        let (mut s, dir) = session("loop-reaches-marker");
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
+        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
+        s.execute("transport.loop", &json!({"start": 0, "end": 240})).unwrap();
+        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
+        s.execute("transport.play", &json!({})).unwrap();
+        s.record_audio = true;
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        assert!(s.execute("transport.clearLoop", &json!({})).is_err(), "the marker the cleared loop reaches is a take outside the write folders");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A refused settings change keeps the live audio setting: the saved one may differ from it (`options.recordAudio`
+    /// changes the session only), and putting the saved one back must not switch a refused take on.
+    #[test]
+    fn a_refused_settings_change_keeps_the_live_audio_setting() {
+        let (mut s, dir) = session("refused-settings-audio");
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
+        s.execute("options.set", &json!({"record_audio": true})).unwrap();
+        s.record_audio = false;
+        s.execute("transport.play", &json!({})).unwrap();
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        assert!(s.execute("options.set", &json!({"record_audio": true, "backups_keep": 7})).is_err(), "a take outside the write folders is refused");
+        assert!(!s.record_audio, "the live audio setting is as it was before the refused change");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A bridged `file.open` during a confined take that is still open in the desktop: the take is kept where it
     /// was recorded, not committed under the opened project. Each stop comes first: with `disarm_on_stop` the stop
     /// turns Record off, and the pins must still hold until the desktop ends the take.

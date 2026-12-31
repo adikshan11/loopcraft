@@ -813,6 +813,8 @@ fn stem(file: &str) -> String {
     file.rsplit_once('.').map_or(file, |(stem, _)| stem).to_string()
 }
 
+/// Saves the open project as a template named by `name`: the plugins' settings as the editors hold them now, in a copy;
+/// the open project is not edited.
 fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
     let typed = text(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| Error::BadParam("'name' is required".into()))?;
     let name = template_name(typed);
@@ -843,7 +845,7 @@ fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
     // What the plugins' own editors changed since they loaded, as Save keeps it, in a copy: the
     // open project is not edited (no undo step, no unsaved work).
     let mut project = (*s.project).clone();
-    let (_, too_large) = s.with_renderer(|r| r.hosts()).store_or_name(&mut project);
+    let (_, too_large) = crate::hosting::store_heard(s, &mut project);
     // Atomic: a failed save never truncates the template that was there.
     let bytes = serde_json::to_vec_pretty(&project).map_err(|e| Error::Io(e.to_string()))?;
     if replace {
