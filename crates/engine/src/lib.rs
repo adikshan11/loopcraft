@@ -1385,19 +1385,18 @@ impl Session {
         reply
     }
 
+    /// How many record markers the song has: a command that adds one during playback starts a take when the song passes it.
+    fn record_markers(&self) -> usize {
+        self.project.markers.iter().filter(|marker| marker.kind == MarkerKind::Record).count()
+    }
+
     /// After a command in a confined session (read or write roots set): when it started a take (it
     /// armed Record, switched audio recording on while armed, or began playback while Record was
     /// armed), the take is pinned to the session's write folders. A refused folder, or a session
     /// without write folders, undoes the command: audio recording, Record and playback go back to
     /// `before`, and playback the command started is stopped.
     /// `before` is audio recording, Record and playback as they were when the command began.
-    /// How many record markers the song has: a command that adds one during playback starts a take when the song passes it.
-    fn record_markers(&self) -> usize {
-        self.project.markers.iter().filter(|marker| marker.kind == MarkerKind::Record).count()
-    }
-
-    /// Pins the write folders of a take this command starts (see [`Session::run`]), and clears the pins once no
-    /// take can start: Record is off, nothing plays and the desktop has no take open. A refused pin undoes the start.
+    /// Clears the pins once no take can start: Record is off, nothing plays and the desktop has no take open.
     fn confine_started_recording(&mut self, before: (bool, bool, bool, bool), markers_before: usize) -> Result<()> {
         let (audio_before, armed_before, playing_before, song_before) = before;
         let recording = self.record_audio && self.live.armed;

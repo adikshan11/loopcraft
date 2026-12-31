@@ -1054,7 +1054,7 @@ pub(crate) fn set(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(scripts) = stored_scripts {
         prefs.script_shortcuts = scripts;
         // A command shortcut that a hidden script holds would make the next load drop that script's binding.
-        if hidden_script_clash(&prefs) {
+        if Session::hidden_script_clash(&prefs) {
             return Err(Error::BadParam("that combination is a script's shortcut, outside the agent's file grants: pick other keys".into()));
         }
     }
