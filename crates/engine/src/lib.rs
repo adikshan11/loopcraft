@@ -193,9 +193,21 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Why a confined command may not replace the project while a take is open or armed.
 const TAKE_PENDING_MESSAGE: &str = "a take is open or armed, and it is committed to the project it started in: another project cannot be opened, created or recovered from a confined request until it ends";
 
+thread_local! {
+    /// The commands that replaced the project on this thread: read only by the test that checks `replaces_project` lists them all.
+    pub(crate) static REPLACERS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Notes a command that replaced the project, in tests only.
+fn record_replacer(id: &str, replaced: bool) {
+    if replaced && cfg!(test) {
+        REPLACERS.with(|r| r.borrow_mut().push(id.to_string()));
+    }
+}
+
 /// The commands that replace the open project: a new, opened, recovered, restored or imported one.
 fn replaces_project(id: &str) -> bool {
-    matches!(id, "file.new" | "file.open" | "file.revert" | "file.openZip" | "file.recover" | "file.restoreBackup" | "file.importMidi")
+    matches!(id, "file.new" | "file.newFromTemplate" | "file.open" | "file.revert" | "file.openZip" | "file.recover" | "file.restoreBackup" | "file.importMidi")
         || id.starts_with("file.newFromTemplate.")
         || id.starts_with("file.openDemo.")
 }
@@ -1327,6 +1339,7 @@ impl Session {
         self.project_replaced = false;
         let ran = (cmd.run)(self, params);
         let replaced = std::mem::take(&mut self.project_replaced);
+        record_replacer(id, replaced);
         let ran = if replaced && confined && take_pending { Err(Error::Io(TAKE_PENDING_MESSAGE.into())) } else { ran };
         // Taken before the take check: a refused take puts the song mode back, so the mode the command left is read here.
         let mode_moved = self.song_mode != recording_before.3;

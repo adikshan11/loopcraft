@@ -1694,6 +1694,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A confined new-from-template with a take open is refused before it replaces the project: playback keeps running,
+    /// the take stays armed, the project is the same, and the recovery copy is still there. Its own data folder.
+    #[test]
+    fn a_confined_new_from_template_during_an_open_take_is_refused_before_anything_changes() {
+        crate::scope::isolate();
+        let (mut s, dir) = session("template-take");
+        let inside = dir.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        s.read_roots = Some(Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+        s.execute("transport.play", &json!({})).unwrap();
+        s.execute("transport.record", &json!({"on": true, "play": false})).unwrap();
+        assert!(s.live.armed, "the take is armed");
+        s.execute("transport.tempo", &json!({"bpm": 99})).unwrap();
+        s.autosave().unwrap();
+        assert!(s.copy.is_some() && crate::autosave::recovery().is_some(), "the recovery copy exists before the refusal");
+        let project = s.project.clone();
+        assert!(s.execute("file.newFromTemplate", &json!({})).is_err(), "a take that is open is not replaced");
+        assert!(s.with_renderer(|r| r.playing), "playback keeps running");
+        assert!(s.live.armed, "the take stays armed");
+        assert!(std::sync::Arc::ptr_eq(&project, &s.project), "the project is the same");
+        assert!(s.copy.is_some() && crate::autosave::recovery().is_some(), "the recovery copy is still there");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A take refused after it ran keeps the selection and the counters the command found: the grouped tracks, the
+    /// pattern picks, and the mixer and script counters are as they were before it.
+    #[test]
+    fn a_refused_take_keeps_the_selection_and_its_counters() {
+        let (mut s, dir) = session("refused-take-selection");
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        s.together = vec![1, 2];
+        s.view.arrange.pattern_picks = Some(vec![0, 1]);
+        let (edits, stepped) = (s.mixer_edits(), s.scripts.stepped);
+        assert!(s.execute("tools.recordAudio", &json!({})).is_err(), "a take outside the write folders is refused");
+        assert_eq!((s.together.clone(), s.view.arrange.pattern_picks.clone()), (vec![1, 2], Some(vec![0, 1])), "the selection is kept");
+        assert_eq!((s.mixer_edits(), s.scripts.stepped), (edits, stepped), "the counters are kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn session(name: &str) -> (Session, PathBuf) {
         let dir = std::env::temp_dir().join(format!("loopcraft-recording-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
