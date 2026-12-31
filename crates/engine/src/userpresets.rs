@@ -212,11 +212,22 @@ fn take_files(plugin: &mut Plugin, saved: &Saved) {
 /// before it is opened, and the files it plays before the plugin takes them.
 pub(crate) fn load(plugin: &mut Plugin, name: &str, roots: Option<&Roots>) -> Result<()> {
     let kind = plugin.kind;
-    // A confined request names the preset by its exact file name and never lists the folder: a listing
-    // would show names outside its grants, and a missing name would be answered with the names there are.
-    let own = match (roots, file(kind, name).ok().filter(|path| path.is_file())) {
-        (Some(_), Some(_)) => name.to_string(),
-        (Some(_), None) => return Err(Error::NotFound(format!("{} has no preset '{name}' within the agent's file grants", kind.label()))),
+    // A confined request lists the user's folder only when its read roots include the folder: the names
+    // it shows are then inside its grant. Otherwise it names the preset by its exact file name, and a
+    // missing name is answered without the names there are.
+    let granted = match roots {
+        Some(roots) => folder().is_ok_and(|folder| roots.check(&folder, Access::Read).is_ok()),
+        None => true,
+    };
+    let own = match (roots, granted) {
+        (Some(_), false) => match file(kind, name).ok().filter(|path| path.is_file()) {
+            Some(_) => name.to_string(),
+            None => return Err(Error::NotFound(format!("{} has no preset '{name}' within the agent's file grants", kind.label()))),
+        },
+        (Some(_), true) => match find(kind, name) {
+            Some(own) => own,
+            None => return Err(Error::NotFound(format!("{} has no preset '{name}' within the agent's file grants", kind.label()))),
+        },
         (None, _) => match find(kind, name) {
             Some(own) => own,
             None => {
