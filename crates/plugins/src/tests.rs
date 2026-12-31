@@ -5,7 +5,6 @@
 
 use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_void};
-use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -426,14 +425,22 @@ unsafe extern "C" fn factory(id: *const c_char) -> *const c_void {
 static ENTRY: clap_plugin_entry = clap_plugin_entry { clap_version: CLAP_VERSION, init: Some(init), deinit: Some(deinit), get_factory: Some(factory) };
 
 /// The stand-ins as the file `stand.clap`, kept loaded by the returned handle.
+/// The stand-in's file, absolute as every plugin the host is given must be: the host never searches for a bare or relative
+/// name. The library is remembered under this path, and loads of it name the same path.
+fn stand_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("stand.clap")
+}
+
+/// The stand-in library, registered under its absolute path, so loads of that path find it.
 fn library() -> Arc<clap::Library> {
-    let lib = unsafe { clap::Library::with_entry(&ENTRY, Path::new("stand.clap"), None) }.unwrap();
+    let lib = unsafe { clap::Library::with_entry(&ENTRY, &stand_path(), None) }.unwrap();
     clap::remember(&lib);
     lib
 }
 
+/// Loads the stand-in plugin `id` from the path the library is registered under.
 fn load(id: &str, state: &[u8]) -> Box<dyn Played> {
-    clap::load(Path::new("stand.clap"), id, state, 48000.0, 512).unwrap()
+    clap::load(&stand_path(), id, state, 48000.0, 512).unwrap()
 }
 
 #[test]
@@ -574,6 +581,7 @@ fn a_copy_let_go_off_the_audio_thread_is_not_told_to_stop_processing_there() {
     assert_eq!(STOPPED_OFF_THREAD.load(Ordering::SeqCst), before, "stop_processing came from a thread that is not the audio thread");
 }
 
+/// An installed instrument on a channel plays through the host when the project is rendered.
 #[test]
 fn the_render_plays_an_installed_instrument_through_the_host() {
     use loopcraft_audio::{PlayMode, SampleBank, render_offline};
@@ -581,7 +589,7 @@ fn the_render_plays_an_installed_instrument_through_the_host() {
     let _lib = library();
     crate::install();
     let mut p = Project::default();
-    let entry = Hosted { path: "stand.clap".into(), id: "test.synth".into(), name: "Synth".into(), uid: 1, ..Hosted::default() };
+    let entry = Hosted { path: stand_path().to_string_lossy().into_owned(), id: "test.synth".into(), name: "Synth".into(), uid: 1, ..Hosted::default() };
     p.channels[0].plugin = Plugin::of_hosted(entry, true);
     p.channels[0].volume = 1.0;
     let id = p.channels[0].id;
@@ -661,20 +669,22 @@ fn a_plugin_lists_its_parameters_and_hides_what_it_hides() {
     assert_eq!(synth.params(), vec![param(MODE, "Mode", 4.0, 1.0, 4), level, param(GAIN, "Gain", 2.0, 0.5, 0)]);
 }
 
+/// A copy that crashes while its parameters are read is not handed out, and the host is left for its crash.
 #[test]
 #[cfg(guarded)]
 fn a_plugin_that_crashes_telling_its_parameters_does_not_load() {
     let _lib = library();
-    let made = clap::load(Path::new("stand.clap"), "test.params-crash", &[], 48000.0, 512);
+    let made = clap::load(&stand_path(), "test.params-crash", &[], 48000.0, 512);
     assert!(made.is_err(), "a copy that crashed as it was set up was handed to the render");
     host_is_left_for(3);
 }
 
+/// A copy that crashes while its extension is handed out is not handed out, and the host is left for its crash.
 #[test]
 #[cfg(guarded)]
 fn a_plugin_that_crashes_handing_out_its_parameters_extension_does_not_load() {
     let _lib = library();
-    let made = clap::load(Path::new("stand.clap"), "test.extension-crash", &[], 48000.0, 512);
+    let made = clap::load(&stand_path(), "test.extension-crash", &[], 48000.0, 512);
     assert!(made.is_err(), "a copy that crashed as it started was handed to the render");
     host_is_left_for(4);
 }
