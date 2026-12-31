@@ -1904,6 +1904,8 @@ mod tests {
     #[test]
     fn a_marker_arm_with_audio_off_keeps_its_folders_until_audio_is_enabled() {
         let (mut s, dir, inside, _outside) = marker_song("marker-midi-then-audio");
+        // The project lives in the kept folder, so the take's recordings folder is one the arm's pin covers.
+        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
         s.record_audio = false;
         s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
         s.execute("transport.seek", &json!({"tick": 200})).unwrap();
