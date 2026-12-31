@@ -127,20 +127,30 @@ mod tests {
         assert_eq!(s.controllers.linking, Some((1, 2)), "the refused replacement gives the link back");
     }
 
-    /// Every command that replaces the project, run with no parameters in a confined session with no folders, is one
-    /// `replaces_project` lists. A command that replaces it and is not listed is not refused while a take is open.
-    /// (A command that replaces only with some parameter is not run here.)
+    /// Every command that tries to replace the project, run with no parameters in a confined session with no folders and a
+    /// take open, is refused, and the project stays the one it was. The guard is in `replace_project`, so no command can
+    /// be missed by a list of them. (A command that replaces only with some parameter is not run here.)
     #[test]
-    fn every_command_that_replaces_the_project_is_listed() {
+    fn every_command_that_replaces_the_project_is_refused_while_a_take_is_open() {
         crate::scope::isolate();
         let none: &[std::path::PathBuf] = &[];
+        let mut attempted = Vec::new();
         for command in crate::COMMANDS.iter() {
-            let mut s = Session { read_roots: Some(Roots::new(none, none).unwrap()), write_roots: Some(Roots::new(none, none).unwrap()), ..Session::default() };
-            let _ = s.execute(command.id, &serde_json::json!({}));
+            let mut s = Session {
+                read_roots: Some(Roots::new(none, none).unwrap()),
+                write_roots: Some(Roots::new(none, none).unwrap()),
+                take_open: true,
+                ..Session::default()
+            };
+            let before = s.project.clone();
+            let result = s.execute(command.id, &serde_json::json!({}));
+            let tried = crate::REPLACERS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+            if !tried.is_empty() {
+                assert!(result.is_err(), "{} replaces the project while a take is open", command.id);
+                assert!(std::sync::Arc::ptr_eq(&s.project, &before), "{} changed the project it was refused", command.id);
+                attempted.extend(tried);
+            }
         }
-        let replaced = crate::REPLACERS.with(|r| std::mem::take(&mut *r.borrow_mut()));
-        assert!(replaced.iter().any(|id| id == "file.new"), "the sweep reaches a replacing command: {replaced:?}");
-        let unlisted: Vec<&String> = replaced.iter().filter(|id| !crate::replaces_project(id)).collect();
-        assert!(unlisted.is_empty(), "these replace the project but replaces_project does not list them: {unlisted:?}");
+        assert!(attempted.iter().any(|id| id == "file.new"), "the sweep reaches a replacing command: {attempted:?}");
     }
 }

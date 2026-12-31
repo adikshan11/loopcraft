@@ -1512,6 +1512,32 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A confined mixer load of a track state whose effect path is relative settles it onto the folder of the open project,
+    /// as the load of an unconfined session does. Fails if the settle is removed: the path stays relative.
+    #[test]
+    fn a_confined_mixer_state_with_a_relative_effect_path_settles_it_onto_the_project_folder() {
+        crate::test_plugins::install();
+        let dir = std::env::temp_dir().join(format!("loopcraft-mixer-settle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("knobs.clap"), b"").unwrap();
+        let hosted = loopcraft_project::Hosted { path: "knobs.clap".into(), id: "knobs".into(), name: "KNOBS".into(), uid: 9414, ..Default::default() };
+        let mut state = serde_json::to_value(Insert::default()).unwrap();
+        state["effects"] =
+            json!([{ "plugin": serde_json::to_value(Plugin::of_hosted(hosted, false)).unwrap(), "enabled": true, "mix": 1.0, "smart_disable": false }]);
+        let path = dir.join("knobs.loopmix");
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let roots = || Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+        let mut s =
+            Session { path: Some(dir.join("song.loopproj").to_str().unwrap().to_string()), read_roots: roots(), write_roots: roots(), ..Session::default() };
+        let loaded = s.execute("mixer.loadState", &json!({"insert": 1, "path": path.to_str().unwrap()}));
+        assert!(loaded.is_ok(), "a confined mixer load of a relative effect path succeeds once it is settled: {loaded:?}");
+        let settled = crate::hosting::settle_path(crate::hosting::base_of(s.path.as_deref()).as_deref(), "knobs.clap");
+        assert_ne!(settled, "knobs.clap", "the settled path is not the relative one");
+        let hosted = s.project.mixer[1].effects.first().and_then(|e| e.plugin.hosted.clone());
+        assert_eq!(hosted.as_ref().map(|h| h.path.as_str()), Some(settled.as_str()), "the effect is settled onto the project folder");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A confined mixer load of a track state whose installed effect lies inside the read roots succeeds, and the effect
     /// comes up in the renderer under the mock loader.
     #[test]

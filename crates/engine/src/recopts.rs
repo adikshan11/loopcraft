@@ -457,9 +457,10 @@ fn arm(s: &mut Session, p: &Value) -> Result<Value> {
     let play = flag(p, "play")?.unwrap_or(true) && s.record.play_on_record;
     // A record marker the song passes arms Record from the desktop with `marker` set: the take it starts is pinned to the
     // folders the last confined command that ran during playback was granted (`playback_grants`), however it was reached.
+    // Only a take that records audio writes to a folder, so a MIDI or automation arm is not pinned (and not refused).
     let marker = flag(p, "marker")?.unwrap_or(false);
     s.live.armed = next;
-    if let Some(folders) = s.playback_grants.clone().filter(|_| marker && next && !was) {
+    if let Some(folders) = s.playback_grants.clone().filter(|_| marker && next && !was && s.record_audio) {
         s.pin_record_roots(&folders)?;
     }
     if s.live.armed && !was && play && !s.with_renderer(|r| r.playing) {

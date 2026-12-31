@@ -680,6 +680,8 @@ pub struct Renderer {
     jumped: u128,
     /// A jump waiting for its line ([`Project::jumps`]): where it is made, and where it goes.
     jump: Option<(f64, f64)>,
+    /// How many seeks moved the song position ([`Renderer::seek_count`]): playback itself does not count.
+    seeks: u64,
     /// A record marker was passed since the interface last asked ([`Renderer::take_record`]).
     record: bool,
     voices: Vec<Voice>,
@@ -970,6 +972,7 @@ impl Renderer {
             cues: None,
             jumped: 0,
             jump: None,
+            seeks: 0,
             record: false,
             voices: Vec::with_capacity(MAX_VOICES),
             next_voice: 1,
@@ -1193,7 +1196,19 @@ impl Renderer {
         self.pos
     }
 
+    /// How many seeks have moved the song position. Playback advances the position on its own, so a command that
+    /// asks what it moved reads this count, not the position.
+    pub fn seek_count(&self) -> u64 {
+        self.seeks
+    }
+
+    /// Whether a jump is queued for its line and has not been made yet.
+    pub fn jump_pending(&self) -> bool {
+        self.jump.is_some()
+    }
+
     pub fn seek(&mut self, tick: f64) {
+        self.seeks += 1;
         self.move_playhead(self.pos, tick.max(0.0), false);
         self.seeked = true;
         self.jump = None;

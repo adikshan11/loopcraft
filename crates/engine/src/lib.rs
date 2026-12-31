@@ -194,7 +194,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 const TAKE_PENDING_MESSAGE: &str = "a take is open or armed, and it is committed to the project it started in: another project cannot be opened, created or recovered from a confined request until it ends";
 
 thread_local! {
-    /// The commands that replaced the project on this thread: read only by the test that checks `replaces_project` lists them all.
+    /// The commands that tried to replace the project on this thread: read only by the test that checks each is refused while a take is open.
     pub(crate) static REPLACERS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -205,11 +205,17 @@ fn record_replacer(id: &str, replaced: bool) {
     }
 }
 
-/// The commands that replace the open project: a new, opened, recovered, restored or imported one.
-fn replaces_project(id: &str) -> bool {
-    matches!(id, "file.new" | "file.newFromTemplate" | "file.open" | "file.revert" | "file.openZip" | "file.recover" | "file.restoreBackup" | "file.importMidi")
-        || id.starts_with("file.newFromTemplate.")
-        || id.starts_with("file.openDemo.")
+/// What playback can reach: the markers, the loop, whether it plays, song mode, the audio-record setting, the seeks that
+/// moved the song position and a queued jump. Playback itself advances the position, so the position is not compared.
+#[derive(Clone, Debug, PartialEq)]
+struct Reach {
+    markers: Vec<loopcraft_project::Marker>,
+    loop_range: Option<(u32, u32)>,
+    playing: bool,
+    song_mode: bool,
+    record_audio: bool,
+    seeks: u64,
+    jump_pending: bool,
 }
 
 /// What the commands of one gesture share: the command and its `drag`.
@@ -522,6 +528,8 @@ pub struct Session {
     pub(crate) take_dir: Option<std::path::PathBuf>,
     /// Set by `replace_project` and read by `run`: the command that ran replaced the project (see `run`).
     pub(crate) project_replaced: bool,
+    /// Set by `replace_project` and read by `run`: a confined replacement met an open or armed take and was refused.
+    pub(crate) replacement_refused: bool,
     /// The write folders of the last confined command that ran while playback was running or started it. A take that
     /// playback starts later (a record marker the song passes, a queued jump it lands on) is pinned to these, so it
     /// commits only inside what that command was granted. An unconfined command that starts or stops playback clears it.
@@ -658,6 +666,7 @@ impl Session {
             take_open: false,
             take_dir: None,
             project_replaced: false,
+            replacement_refused: false,
             playback_grants: None,
             renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
             project,
@@ -1148,6 +1157,14 @@ impl Session {
     /// repaired in it and which of its samples did not load.
     pub(crate) fn replace_project(&mut self, mut project: Project, path: Option<String>) -> Vec<String> {
         self.project_replaced = true;
+        // The one guard for every way a project is replaced (a command, a template, a demo, a recent file, a bounced
+        // request): a confined replacement while a take is open or armed is refused here, before anything below stops
+        // playback, cancels placing jobs or clears the recovery copy. The take would be committed into the project that
+        // replaces it. `run` fails the command that asked.
+        if (self.read_roots.is_some() || self.write_roots.is_some()) && (self.take_open || self.live.armed) {
+            self.replacement_refused = true;
+            return Vec::new();
+        }
         // The plugin files are settled once, where the project comes in: a relative one is taken from the folder the
         // project came from. Denials belong to the project they were made in, so a new project starts without any.
         let base = hosting::base_of(path.as_deref());
@@ -1293,18 +1310,10 @@ impl Session {
     /// start, rolls the project, the selection and the armed track back to how they were.
     fn run(&mut self, id: &str, params: &Value) -> Result<Value> {
         let cmd = COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
-        let confined = self.read_roots.is_some() || self.write_roots.is_some();
-        let take_pending = self.take_open || self.live.armed;
-        // A confined command that replaces the project is refused before anything runs while a take is open or armed:
-        // replacing the project stops playback, cancels placing jobs and removes the recovery copy, and the take would be
-        // committed into the project that replaces it.
-        if confined && take_pending && replaces_project(id) {
-            return Err(Error::Io(TAKE_PENDING_MESSAGE.into()));
-        }
         // Everything a refused command may change beyond the project, the selection, the history and the playhead
-        // (see `rollback`): taken before anything runs, put back in one place.
-        let rolled = rollback::Rollback::take(self);
-        let rolled = if replaces_project(id) { rolled.for_replacement(self) } else { rolled };
+        // (see `rollback`): taken before anything runs, put back in one place. The live state and the controllers are
+        // taken for every command, so no command that replaces the project can reset them unkept.
+        let rolled = rollback::Rollback::take(self).for_replacement(self);
         // A save keeps the plugins' own state in the open project too, before the snapshot the
         // command is compared with: what is saved is no edit, but later undo steps, copies and
         // saves start from it.
@@ -1330,6 +1339,8 @@ impl Session {
         let recording_before = (self.record_audio, self.live.armed, self.with_renderer(|r| r.playing), self.song_mode);
         // The playhead goes back too: a mode switch moves it to the start, which a refused take must not keep.
         let playhead_before = (self.live.start, self.with_renderer(|r| r.pos_ticks()));
+        // What playback can reach, as the command found it: a command that changes it sets the grants (see `remember_playback_grants`).
+        let reach_before = self.reach();
         // The undo and redo steps go back too: a refused step (an undo or redo that restores a record marker) must not keep the step it took.
         let history_before = (self.undo.clone(), self.redo.clone(), self.dirty);
         // A command may save preferences before a confined refusal undoes it: they go back too.
@@ -1337,10 +1348,12 @@ impl Session {
         // A take that is open or armed when the command runs is committed into the project it started in. A confined
         // command may not replace the project meanwhile: the bridge's open would receive the take (see `run` below).
         self.project_replaced = false;
+        self.replacement_refused = false;
         let ran = (cmd.run)(self, params);
         let replaced = std::mem::take(&mut self.project_replaced);
         record_replacer(id, replaced);
-        let ran = if replaced && confined && take_pending { Err(Error::Io(TAKE_PENDING_MESSAGE.into())) } else { ran };
+        // `replace_project` refused the replacement before it changed anything (see there); the command that asked fails.
+        let ran = if std::mem::take(&mut self.replacement_refused) { Err(Error::Io(TAKE_PENDING_MESSAGE.into())) } else { ran };
         // Taken before the take check: a refused take puts the song mode back, so the mode the command left is read here.
         let mode_moved = self.song_mode != recording_before.3;
         // Only a take the grants refuse after the command ran undoes the preferences it saved: a command
@@ -1348,7 +1361,7 @@ impl Session {
         let undo_prefs = ran.is_ok();
         let result = ran.and_then(|value| self.confine_started_recording(recording_before).map(|()| value));
         if result.is_ok() {
-            self.remember_playback_grants(recording_before.2);
+            self.remember_playback_grants(&reach_before);
         }
         if result.is_err() {
             // What it let go of comes back as it was.
@@ -1547,19 +1560,42 @@ impl Session {
         reply
     }
 
-    /// Remembers what a confined command grants the takes that playback starts later: a confined command that ran while
-    /// playback was running, or started it, sets `playback_grants` to the write folders it was given. An unconfined command
-    /// that starts or stops playback forgets them. Unrelated commands are otherwise left alone.
-    fn remember_playback_grants(&mut self, playing_before: bool) {
+    /// What playback can reach now (see [`Reach`]).
+    fn reach(&self) -> Reach {
+        let (playing, seeks, jump_pending) = self.with_renderer(|r| (r.playing, r.seek_count(), r.jump_pending()));
+        Reach {
+            markers: self.project.markers.clone(),
+            loop_range: self.loop_range,
+            playing,
+            song_mode: self.song_mode,
+            record_audio: self.record_audio,
+            seeks,
+            jump_pending,
+        }
+    }
+
+    /// Remembers what a confined command grants the takes that playback starts later. A confined command that ran while
+    /// playback was running, or started it, and changed what playback can reach ([`Reach`]) sets `playback_grants` to the
+    /// write folders it was given. A second such command in the same playback keeps only the folders both were given, so
+    /// it never widens them. A command that leaves playback's reach alone, such as a browser search, changes nothing. An
+    /// unconfined command that starts or stops playback forgets them.
+    fn remember_playback_grants(&mut self, reach_before: &Reach) {
         let playing = self.with_renderer(|r| r.playing);
         let confined = self.read_roots.is_some() || self.write_roots.is_some();
         if !confined {
-            if playing != playing_before {
+            if playing != reach_before.playing {
                 self.playback_grants = None;
             }
-        } else if playing || playing_before {
-            self.playback_grants = Some(self.write_roots.as_ref().map(|roots| roots.write().to_vec()).unwrap_or_default());
+            return;
         }
+        if !(playing || reach_before.playing) || self.reach() == *reach_before {
+            return;
+        }
+        let granted = self.write_roots.as_ref().map(|roots| roots.write().to_vec()).unwrap_or_default();
+        self.playback_grants = Some(match self.playback_grants.take() {
+            Some(held) => granted.into_iter().filter(|folder| held.contains(folder)).collect(),
+            None => granted,
+        });
     }
 
     /// After a command in a confined session (read or write roots set): when it starts a take, the take is pinned to the

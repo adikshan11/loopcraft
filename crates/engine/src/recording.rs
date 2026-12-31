@@ -1236,7 +1236,7 @@ mod tests {
         );
         assert!(matches!(reply, Some(Ok(_))), "{reply:?}");
         assert!(s.record_roots.is_empty(), "the request pins nothing: the take it may start is pinned when it starts");
-        assert_eq!(s.playback_grants, Some(vec![inside.clone()]), "the request's folders are remembered during playback");
+        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the request's folders are remembered during playback");
         s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).unwrap();
         assert_eq!(s.record_roots, vec![vec![inside.clone()]], "the marker's take is pinned to the remembered folders");
         s.execute("transport.stop", &json!({})).unwrap();
@@ -1262,7 +1262,7 @@ mod tests {
             .control("engine.executeConfined", &json!({"command": "transport.mode", "params": {"mode": "song"}, "read_roots": [dir], "write_roots": [inside]}));
         assert!(matches!(reply, Some(Ok(_))), "{reply:?}");
         assert!(s.record_roots.is_empty(), "the switch pins nothing");
-        assert_eq!(s.playback_grants, Some(vec![inside.clone()]), "the switch's folders are remembered during playback");
+        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the switch's folders are remembered during playback");
         s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).unwrap();
         assert_eq!(s.record_roots, vec![vec![inside.clone()]], "the marker's take is pinned to them");
         s.execute("transport.stop", &json!({})).unwrap();
@@ -1311,7 +1311,7 @@ mod tests {
         s.record_audio = true;
         s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
         s.execute("transport.clearLoop", &json!({})).expect("the clear is not refused at its time");
-        assert_eq!(s.playback_grants, Some(vec![inside.clone()]), "the clear's folders are remembered during playback");
+        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the clear's folders are remembered during playback");
         assert!(
             s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).is_err(),
             "the marker the cleared loop reaches is a take outside the write folders"
@@ -1335,7 +1335,7 @@ mod tests {
         s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
         s.execute("options.set", &json!({"record_audio": true, "backups_keep": 7})).expect("a settings change is not refused at its time");
         assert!(!s.live.armed, "a settings change arms nothing");
-        assert_eq!(s.playback_grants, Some(vec![inside.clone()]), "the change's folders are remembered during playback");
+        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the change's folders are remembered during playback");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1461,7 +1461,7 @@ mod tests {
         let end = s.project.markers.iter().position(|m| m.kind == loopcraft_project::MarkerKind::End).unwrap();
         s.execute("marker.remove", &json!({"marker": end})).expect("the removal is not refused at its time");
         assert_eq!(s.project.markers.len(), 1, "the Stop marker is gone");
-        assert_eq!(s.playback_grants, Some(vec![inside]), "the confined removal during playback is remembered");
+        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the confined removal during playback is remembered");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1484,7 +1484,7 @@ mod tests {
         s.record_audio = true;
         s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
         s.execute("transport.seek", &json!({"tick": 300})).unwrap();
-        assert_eq!(s.playback_grants, Some(vec![inside.clone()]), "a confined command during playback remembers its folders");
+        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "a confined command during playback remembers its folders");
         // The bridge restores the desktop's grants, which are none: the song passes the record marker and the desktop arms.
         s.write_roots = None;
         assert!(
@@ -1736,6 +1736,120 @@ mod tests {
         assert!(s.execute("tools.recordAudio", &json!({})).is_err(), "a take outside the write folders is refused");
         assert_eq!((s.together.clone(), s.view.arrange.pattern_picks.clone()), (vec![1, 2], Some(vec![0, 1])), "the selection is kept");
         assert_eq!((s.mixer_edits(), s.scripts.stepped), (edits, stepped), "the counters are kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Plays on a block at a time, as the desktop's frames do, until the song passes a record marker; true once it has.
+    fn play_past_record(s: &mut Session) -> bool {
+        let mut block = vec![0.0_f32; 512];
+        for _ in 0..20_000 {
+            s.with_renderer(|r| r.render(&mut block));
+            if s.with_renderer(|r| r.take_record()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A song that plays past a record marker in song mode, with the folders of the first confined request on it.
+    fn marker_song(name: &str) -> (Session, PathBuf, PathBuf, PathBuf) {
+        let (mut s, dir) = session(name);
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
+        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
+        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
+        s.execute("transport.play", &json!({})).unwrap();
+        s.record_audio = true;
+        (s, dir, inside, outside)
+    }
+
+    /// A seek under narrow folders, then a browser search under wide ones: the search changes what playback can reach
+    /// not at all, so the take the record marker starts is pinned to the narrow folders the seek was given.
+    #[test]
+    fn a_browser_search_under_wider_folders_does_not_widen_the_grants_a_seek_set() {
+        let (mut s, dir, inside, outside) = marker_song("grants-search-wide");
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        s.execute("transport.seek", &json!({"tick": 200})).unwrap();
+        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the seek grants the narrow folder");
+        s.write_roots = Some(Roots::new(&[], &[inside.clone(), outside.clone()]).unwrap());
+        s.execute("browser.search", &json!({"query": "pattern"})).unwrap();
+        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the search widens nothing");
+        // The bridge restores the desktop's grants, which are none: the song passes the record marker and the take is refused.
+        s.write_roots = None;
+        assert!(play_past_record(&mut s), "the song passes the record marker");
+        assert!(
+            s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).is_err(),
+            "the take is pinned to the narrow folders, which do not cover the project folder"
+        );
+        assert!(!s.live.armed, "the refused take does not arm Record");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The reverse: a browser search under wide folders first changes no grant, then a seek under narrow folders grants
+    /// the narrow folder, and a later seek under wide folders keeps only the narrow one.
+    #[test]
+    fn a_seek_after_a_wide_search_grants_the_narrow_folder_and_a_wider_seek_keeps_it() {
+        let (mut s, dir, inside, outside) = marker_song("grants-search-first");
+        s.write_roots = Some(Roots::new(&[], &[inside.clone(), outside.clone()]).unwrap());
+        s.execute("browser.search", &json!({"query": "pattern"})).unwrap();
+        assert_eq!(s.playback_grants, None, "a search that changes nothing grants nothing");
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        s.execute("transport.seek", &json!({"tick": 200})).unwrap();
+        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the seek grants the narrow folder");
+        s.write_roots = Some(Roots::new(&[], &[inside.clone(), outside.clone()]).unwrap());
+        s.execute("transport.seek", &json!({"tick": 300})).unwrap();
+        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "a wider seek in the same playback keeps the narrow folder");
+        s.write_roots = None;
+        assert!(play_past_record(&mut s), "the song passes the record marker");
+        assert!(
+            s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).is_err(),
+            "the take is pinned to the narrow folder, which does not cover the project folder"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A marker arm of Record while no audio is recorded (MIDI or automation) is neither pinned to the remembered folders nor
+    /// refused by them: no take writes audio.
+    #[test]
+    fn a_marker_arm_without_audio_recording_is_not_pinned_or_refused() {
+        let (mut s, dir, inside, _) = marker_song("marker-arm-midi");
+        s.record_audio = false;
+        s.playback_grants = Some(Vec::new());
+        s.write_roots = None;
+        let armed = s.execute("transport.record", &json!({"on": true, "play": false, "marker": true}));
+        assert!(armed.is_ok(), "a MIDI marker arm is not refused: {armed:?}");
+        assert!(s.live.armed, "Record is armed");
+        assert!(s.record_roots.is_empty(), "the arm pins no folder: {:?} (inside: {inside:?})", s.record_roots);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each entry point that replaces the project is refused, and leaves the project it had, while a confined take is open.
+    /// The one guard is in `replace_project`. The MIDI import is asserted only to fail with the project unchanged: a file
+    /// that is not a MIDI file fails before any replacement, so this does not show the import reached the guard.
+    #[test]
+    fn a_confined_replacement_through_each_entry_point_is_refused_while_a_take_is_open() {
+        let (mut s, dir) = session("replace-refused");
+        let inside = dir.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
+        s.read_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&inside), std::slice::from_ref(&inside)).unwrap());
+        s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&inside), std::slice::from_ref(&inside)).unwrap());
+        s.set_take_open(true);
+        let before = s.project.clone();
+        let entries = [
+            ("file.openDemo.afterHours", json!({})),
+            ("file.newFromTemplate", json!({"template": "basic"})),
+            ("file.new", json!({})),
+            ("file.importMidi", json!({"path": inside.join("missing.mid").to_str().unwrap(), "mode": "newProject"})),
+        ];
+        for (id, params) in entries {
+            let result = s.execute(id, &params);
+            assert!(result.is_err(), "{id} is refused while a take is open: {result:?}");
+            assert!(std::sync::Arc::ptr_eq(&s.project, &before), "{id} leaves the project it had");
+        }
+        assert!(s.take_open, "the refusals leave the take open");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

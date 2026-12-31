@@ -113,6 +113,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A confined channel load of a state whose plugin path is relative settles it onto the folder of the open project,
+    /// as the load of an unconfined session does, so the plugin is read from inside the read roots. Fails if the settle
+    /// is removed: the path stays relative and the load is refused or lands on the wrong file.
+    #[test]
+    fn a_confined_channel_state_with_a_relative_plugin_path_settles_it_onto_the_project_folder() {
+        crate::test_plugins::install();
+        let dir = std::env::temp_dir().join(format!("loopcraft-chanstate-settle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("knobs.clap"), b"").unwrap();
+        let hosted = loopcraft_project::Hosted { path: "knobs.clap".into(), id: "knobs".into(), name: "KNOBS".into(), uid: 9413, ..Default::default() };
+        let state = Channel { plugin: loopcraft_project::Plugin::of_hosted(hosted, true), ..Channel::default() };
+        let path = dir.join("knobs.loopchan");
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let mut s = Session::default();
+        s.path = Some(dir.join("song.loopproj").to_str().unwrap().to_string());
+        s.execute("channel.add", &json!({"kind": "pluck"})).unwrap();
+        let roots = || Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+        s.read_roots = roots();
+        s.write_roots = roots();
+        let loaded = s.execute("channel.loadState", &json!({"channel": s.channel, "path": path.to_str().unwrap()}));
+        assert!(loaded.is_ok(), "a confined load of a relative plugin path succeeds once it is settled: {loaded:?}");
+        let settled = crate::hosting::settle_path(crate::hosting::base_of(s.path.as_deref()).as_deref(), "knobs.clap");
+        assert_ne!(settled, "knobs.clap", "the settled path is not the relative one");
+        let hosted = s.project.channels[s.channel].plugin.hosted.clone();
+        assert_eq!(hosted.as_ref().map(|h| h.path.as_str()), Some(settled.as_str()), "the plugin is settled onto the project folder");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A confined channel load of a state whose installed plugin lies inside the read roots succeeds, and the plugin
     /// comes up in the renderer under the mock loader.
     #[test]
