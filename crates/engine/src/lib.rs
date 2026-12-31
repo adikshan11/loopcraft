@@ -220,6 +220,7 @@ struct Reach {
 }
 
 impl PartialEq for Reach {
+    /// Two reaches are equal when they share the project (by pointer) and agree on everything else playback reads.
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.project, &other.project)
             && self.loop_range == other.loop_range
