@@ -1917,6 +1917,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A desktop seek queues a jump to the next jump marker. A confined seek that lands past a stop marker replaces that
+    /// queued target, and the playback that will take the jump keeps the folders it was given.
+    #[test]
+    fn a_confined_seek_past_a_stop_redirects_a_queued_jump_and_keeps_its_folders() {
+        let (mut s, dir) = session("jump-redirect");
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
+        s.execute("marker.add", &json!({"kind": "stop", "tick": 480})).unwrap();
+        s.execute("marker.add", &json!({"kind": "jump", "tick": 960})).unwrap();
+        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
+        s.execute("transport.play", &json!({})).unwrap();
+        s.execute("transport.seek", &json!({"tick": 0})).unwrap();
+        assert_eq!(s.with_renderer(|r| r.jump_target()).map(|j| j.1), Some(0.0), "the desktop seek queues a jump to tick 0");
+        assert_eq!(s.playback_grants, None, "an unconfined seek during playback keeps no folders");
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        s.execute("transport.seek", &json!({"tick": 600})).unwrap();
+        assert_eq!(s.with_renderer(|r| r.jump_target()).map(|j| j.1), Some(600.0), "the confined seek replaces the queued target");
+        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the redirect changed what playback reaches, so its folders are kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clip that a confined edit makes run past a record marker changes what playback reaches, so the take the marker
+    /// starts keeps the folders of that edit.
+    #[test]
+    fn a_confined_clip_that_runs_past_a_record_marker_keeps_its_folders() {
+        let (mut s, dir, inside, _outside) = marker_song("clip-past-record");
+        assert_eq!(s.playback_grants, None, "the unconfined play keeps no folders");
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        s.execute("playlist.addClip", &json!({"start": 0, "len": 960})).unwrap();
+        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the clip past the record marker changed reach, so its folders are kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn session(name: &str) -> (Session, PathBuf) {
         let dir = std::env::temp_dir().join(format!("loopcraft-recording-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

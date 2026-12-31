@@ -173,6 +173,25 @@ impl Session {
 mod tests {
     use super::*;
 
+    /// A refused recovery moves nothing: with a take open, a confined file.recover keeps the copy it had and the file it names.
+    #[test]
+    fn a_refused_recovery_during_a_take_keeps_the_copy_and_its_file() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-recover-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("autosave-1.loopproj");
+        std::fs::write(&copy, b"the copy the user has").unwrap();
+        let mut s = Session { copy: Some(copy.clone()), autosaved: Some(7), ..Session::default() };
+        s.read_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+        s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+        s.set_take_open(true);
+        assert!(s.execute("file.recover", &json!({})).is_err(), "a refused recovery is an error");
+        assert_eq!(s.copy, Some(copy.clone()), "the copy pointer is untouched");
+        assert_eq!(s.autosaved, Some(7), "the autosave marker is untouched");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"the copy the user has", "the file it names is untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// One test: the data folder is process-global state.
     #[test]
     fn unsaved_work_survives_and_clean_ends_leave_nothing() {

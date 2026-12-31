@@ -867,6 +867,32 @@ mod tests {
         std::fs::write(path, zip::write(&entries).unwrap()).unwrap();
     }
 
+    /// The names in a folder, sorted.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// With a take open, a confined open of a zip is refused before anything is unpacked: the folder keeps exactly the
+    /// names it had, and no unpacked folder appears beside the zip.
+    #[test]
+    fn a_refused_open_of_a_zip_during_a_take_leaves_the_folder_as_it_was() {
+        let dir = temp("open-refused-take");
+        let path = dir.join("song.zip");
+        let a = encode_wav(&tone(220.0), WavFormat::Pcm16);
+        package_of(&path, &[("samples/a.wav", a.as_slice())]);
+        let before = names_in(&dir);
+        let mut s = Session::default();
+        s.read_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+        s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+        s.set_take_open(true);
+        assert!(s.execute("file.openZip", &json!({"path": path.to_str().unwrap()})).is_err(), "a refused open is an error");
+        assert_eq!(names_in(&dir), before, "the folder keeps exactly the names it had");
+        assert!(!dir.join("song_unpacked").exists(), "nothing is unpacked beside the zip");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn an_open_unpacks_into_a_new_folder_and_leaves_what_was_there() {
         let dir = temp("unpack-fresh");
