@@ -507,16 +507,17 @@ fn settle<T>(kept: &Made, failed: bool, changed: std::result::Result<T, String>)
 }
 
 /// Changes the list of the backups in `dir`. One LoopCraft at a time does so, or each would write
-/// what it read before the other's change. With `anew` a list that cannot be read starts again (the
-/// backups it named stay for good); without, it is left as it is and nothing is changed.
+/// what it read before the other's change. With `anew` a list that cannot be read starts again, empty
+/// (the backups it named stay on disk, unlisted); without, it is left as it is and nothing is changed.
+/// A link at the list's name is never followed: it is refused either way.
 fn change_made<T>(dir: &Path, anew: bool, change: impl FnOnce(&mut Vec<Made>) -> std::result::Result<T, String>) -> std::result::Result<T, String> {
     // Held until the file is closed, also by a process that dies.
     let _turn = take_turn(dir).map_err(|e| format!("{}: {e}", dir.join(TURN).display()))?;
-    // A list that is absent starts empty with `anew`; one that is there but cannot be read is kept as it is:
-    // starting it again would orphan the backups it names.
+    // A list that is absent, malformed or unreadable starts empty with `anew`, so that later saves keep
+    // their backups. A link at its name is still refused.
     let mut made = match made_in(dir) {
         Ok(made) => made,
-        Err(_) if anew && std::fs::symlink_metadata(dir.join(MADE)).is_err() => Vec::new(),
+        Err(_) if anew && !std::fs::symlink_metadata(dir.join(MADE)).is_ok_and(|meta| meta.file_type().is_symlink()) => Vec::new(),
         Err(e) => return Err(e),
     };
     let settled = over().clone();
@@ -1879,7 +1880,29 @@ mod linked_list_tests {
         std::os::unix::fs::symlink(&target, dir.join(MADE)).unwrap();
         assert!(made_in(&dir).is_err(), "read");
         assert!(list_made(&dir, &[]).is_err(), "write");
+        assert!(change_made(&dir, true, |_| Ok(())).is_err(), "a new list does not replace a link either");
         assert_eq!(std::fs::read(&target).unwrap(), b"[]");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A malformed list does not stop the next save from keeping its backup: with `anew` the list starts empty,
+    /// and the backup is listed. Without `anew` the malformed list is left as it is.
+    #[test]
+    fn a_malformed_list_starts_again_for_a_new_backup() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-malformed-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(MADE), b"not json").unwrap();
+        assert!(change_made(&dir, false, |_| Ok(())).is_err(), "without anew the malformed list is kept and nothing changes");
+        assert_eq!(std::fs::read(dir.join(MADE)).unwrap(), b"not json");
+        // The new backup is listed: the list starts again, empty, and takes the entry.
+        change_made(&dir, true, |made| {
+            made.push(Made { project: "project".into(), name: "loopcraft-backup-test.loopproj".into(), print: (0, 0, 0), pending: false });
+            Ok(())
+        })
+        .unwrap();
+        let listed: Vec<Made> = serde_json::from_slice(&std::fs::read(dir.join(MADE)).unwrap()).unwrap();
+        assert_eq!(listed.len(), 1, "the list holds the new backup");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

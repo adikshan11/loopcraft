@@ -1169,10 +1169,7 @@ impl Session {
         // Only a take the grants refuse after the command ran undoes the preferences it saved: a command
         // that failed by itself keeps what it stored (`file.recent` removes a missing project and says so).
         let undo_prefs = ran.is_ok();
-        let result = match ran {
-            Ok(value) => self.confine_started_recording(recording_before).map(|()| value),
-            Err(e) => Err(e),
-        };
+        let result = ran.and_then(|value| self.confine_started_recording(recording_before).map(|()| value));
         if result.is_err() {
             // What it let go of comes back as it was.
             self.unkept.clear();

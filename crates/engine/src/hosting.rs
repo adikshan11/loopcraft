@@ -174,7 +174,7 @@ fn folders(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(Error::BadParam(format!("{add} is no folder")));
         }
         let effective = effective.to_string_lossy().into_owned();
-        if !folders.iter().any(|f| *f == effective) {
+        if !folders.contains(&effective) {
             folders.push(effective);
         }
     }
@@ -429,8 +429,7 @@ mod tests {
         s.edit().channels[0].plugin = Plugin::of_hosted(hosted, true);
         assert_eq!(s.hearable(&s.project).hosted().count(), 0, "the renderer's copy has no such plugin");
         assert_eq!(s.project.hosted().count(), 1, "the project keeps it");
-        let mut slot = EffectSlot::default();
-        slot.plugin = s.project.channels[0].plugin.clone();
+        let mut slot = EffectSlot { plugin: s.project.channels[0].plugin.clone(), ..Default::default() };
         s.hearable_plugin(&mut slot.plugin);
         assert!(slot.plugin.hosted.is_none(), "an effect's copy is left out the same way");
         let _ = std::fs::remove_dir_all(&dir);

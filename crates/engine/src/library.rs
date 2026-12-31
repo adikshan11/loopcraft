@@ -291,7 +291,7 @@ fn find_files(query: &str, limit: usize, read_roots: Option<&craft_mcp::roots::R
         } else if let Some(roots) = read_roots
             // A folder that cannot hold a root lexically is not resolved at all: an unrelated denied folder
             // (a network path, say) costs no lookup. Only the folders that may hold one are resolved.
-            && std::path::absolute(&dir).is_ok_and(|lexical| roots.read().iter().any(|root| root.starts_with(&lexical)))
+            && std::env::current_dir().is_ok_and(|base| lexically_holds_root(&dir, &base, roots.read()))
             // Compared in canonical form on both sides: the roots are canonical, and a folder given relative,
             // or with another spelling of its path (a Windows extended-length prefix), still holds them.
             // Nothing is listed here, only the folder's own path is resolved.
@@ -388,6 +388,13 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     let audio = std::sync::Arc::new(audio);
     s.with_renderer(|r| r.preview(Some(audio)));
     Ok(info)
+}
+
+/// Whether the folder `dir`, made absolute from `base` when it is relative, lexically holds one of the
+/// granted `roots` (or is one). No filesystem lookup: a folder that cannot hold a root is never resolved.
+fn lexically_holds_root(dir: &Path, base: &Path, roots: &[PathBuf]) -> bool {
+    let lexical = if dir.is_absolute() { dir.to_path_buf() } else { base.join(dir) };
+    roots.iter().any(|root| root.starts_with(&lexical))
 }
 
 #[cfg(test)]
@@ -556,5 +563,16 @@ mod tests {
         assert_eq!(clips(&mut s), ["browser.automation0"]);
         s.execute("automation.favorite", &json!({"automation": 0})).unwrap();
         assert!(clips(&mut s).is_empty());
+    }
+    /// A relative library folder is made absolute from the working directory before the lexical check, so a
+    /// relative spelling of a folder that holds a granted root is not skipped as if it held none.
+    #[test]
+    fn a_relative_library_folder_is_compared_from_its_base() {
+        let base = Path::new("/work/project");
+        let roots = [PathBuf::from("/work/project/libs/sample/kit")];
+        assert!(lexically_holds_root(Path::new("libs/sample"), base, &roots), "relative, holds the root");
+        assert!(lexically_holds_root(Path::new("/work/project/libs"), base, &roots), "absolute, holds the root");
+        assert!(!lexically_holds_root(Path::new("elsewhere"), base, &roots), "relative, holds none");
+        assert!(!lexically_holds_root(Path::new("/work/project/libs/other"), base, &roots), "absolute, holds none");
     }
 }

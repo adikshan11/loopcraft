@@ -1143,7 +1143,7 @@ fn shortcut(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     // A confined session cannot see the scripts, so it takes no combination a script holds (and
     // unbinds none): the refusal names nothing of the folder.
-    if s.read_roots.is_some() && scope.is_empty() && !grid && prefs.script_shortcuts.values().any(|keys| taken(keys)) {
+    if s.read_roots.is_some() && scope.is_empty() && !grid && prefs.script_shortcuts.values().any(|keys| taken(keys.as_str())) {
         return Err(Error::BadParam(format!("{wanted} is taken by something outside the agent's file grants: pick other keys")));
     }
     let unbound_scripts: Vec<String> = prefs
