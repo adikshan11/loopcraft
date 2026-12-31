@@ -3,7 +3,11 @@
 //! playhead are restored beside it by `run` itself; everything else a command may change is listed here, in one place,
 //! so that no path can leave one of them changed (see the table in the handoff for each field).
 
-use crate::{Session, View, controllers::Switches, recopts::RecordOptions};
+use crate::{
+    Session, View,
+    controllers::{Controllers, Switches},
+    recopts::{Live, RecordOptions},
+};
 
 /// The session state a command may change, as it was before the command ran.
 pub(crate) struct Rollback {
@@ -37,6 +41,9 @@ pub(crate) struct Rollback {
     denied_files: std::collections::BTreeSet<String>,
     /// The file the project was opened from or saved to: a replacement sets it, so a refused one puts it back.
     path: Option<String>,
+    /// The live state and the controllers, kept only by a command that replaces the project: `replace_project` resets
+    /// both (the links, the retained channels, the patterns followed, the automation pass).
+    replacing: Option<(Live, Controllers)>,
 }
 
 impl Rollback {
@@ -61,7 +68,14 @@ impl Rollback {
             denied_hosts: s.denied_hosts.clone(),
             denied_files: s.denied_files.clone(),
             path: s.path.clone(),
+            replacing: None,
         }
+    }
+
+    /// Also keeps the live state and the controllers, for a command that replaces the project.
+    pub(crate) fn for_replacement(mut self, s: &Session) -> Self {
+        self.replacing = Some((s.live.clone(), s.controllers.clone()));
+        self
     }
 
     /// Puts every field back. The caller syncs the renderer afterwards.
@@ -84,5 +98,31 @@ impl Rollback {
         s.denied_hosts = self.denied_hosts;
         s.denied_files = self.denied_files;
         s.path = self.path;
+        if let Some((live, controllers)) = self.replacing {
+            s.live = live;
+            s.controllers = controllers;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A refused replacement puts back what replacing the project reset in the controllers and the live state.
+    #[test]
+    fn a_refused_replacement_gives_back_the_links_it_reset() {
+        crate::scope::isolate();
+        let mut s = Session::default();
+        s.controllers.linking = Some((1, 2));
+        let rolled = Rollback::take(&s).for_replacement(&s);
+        s.controllers.forget();
+        s.live.retain_channels(&[]);
+        s.live.follow_patterns(&|_| None);
+        crate::autoedit::forget(&mut s);
+        crate::midiio::forget_places(&mut s);
+        assert_eq!(s.controllers.linking, None, "the replacement resets the link");
+        rolled.restore(&mut s);
+        assert_eq!(s.controllers.linking, Some((1, 2)), "the refused replacement gives the link back");
     }
 }

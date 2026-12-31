@@ -129,6 +129,7 @@ pub struct RecordOptions {
 }
 
 impl Default for RecordOptions {
+    /// The record options a new session starts with.
     fn default() -> Self {
         RecordOptions {
             precount: false,
@@ -152,14 +153,14 @@ impl Default for RecordOptions {
 /// The destination row and the MIDI input whose pitches sound independently there.
 type InputGroup = (u32, Option<(Arc<str>, u8)>);
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct HeldInput {
     keys: InputKeys,
     strikes: BTreeMap<u8, u64>,
 }
 
 /// What is being played and recorded right now. Not saved.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Live {
     /// Record is armed.
     pub armed: bool,
@@ -185,6 +186,7 @@ pub struct Live {
 }
 
 /// One trip of a recording take through the pattern.
+#[derive(Clone)]
 struct Pass {
     /// Where it began.
     from: Tick,
@@ -205,11 +207,13 @@ struct Pass {
     key: Option<String>,
 }
 
+/// How many notes each channel has in a pattern, by channel id.
 fn note_counts(project: &Project, pattern: usize) -> BTreeMap<u32, usize> {
     project.patterns.get(pattern).into_iter().flat_map(|p| p.notes.iter().map(|(&id, notes)| (id, notes.len()))).collect()
 }
 
 /// Recording segments in song order. Each ends where the next begins.
+#[derive(Clone)]
 struct SongTake {
     targets: Vec<Target>,
 }
@@ -285,6 +289,7 @@ impl Target {
         project.clips.iter().position(|c| c.source == ClipSource::Pattern { index: pattern } && c.start == self.start && c.offset == self.offset)
     }
 
+    /// Places the take's segment of a pattern on the playlist: it lengthens the clip already there, or adds one on a free track.
     fn place(self, s: &mut Session, pattern: usize, start: Tick, len: Tick, end: Tick) -> Result<()> {
         let extent = s.project.pattern_len(pattern).max(start.saturating_add(len));
         let len = extent.saturating_sub(self.offset).min(end.saturating_sub(self.start)).max(1);
@@ -302,6 +307,7 @@ impl Target {
 }
 
 /// A note in the score log.
+#[derive(Clone)]
 struct Played {
     strike: u64,
     /// The id of the channel it was played on.

@@ -164,13 +164,14 @@ pub struct State {
 }
 
 impl Default for State {
+    /// The editor's start: the draw tool, snapping on, nothing selected or copied.
     fn default() -> Self {
         State { clip: None, props: None, tool: Tool::Draw, snap: true, slide: false, selected: Vec::new(), tolerance: 0.02, value: None, copied: Vec::new() }
     }
 }
 
 /// A pass of automation recording: what was written since the transport last moved.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Take {
     pass: u64,
     /// Where the song was at the last write: a write before it belongs to the next pass (the song looped).
@@ -194,6 +195,7 @@ pub(crate) struct Take {
 }
 
 /// What a pass last wrote of a parameter.
+#[derive(Clone)]
 struct Written {
     target: Target,
     /// The curve written and where the song placed it: the song ticks of the curve's start and of the clip's.

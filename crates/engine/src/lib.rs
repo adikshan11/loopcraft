@@ -1292,6 +1292,7 @@ impl Session {
         // Everything a refused command may change beyond the project, the selection, the history and the playhead
         // (see `rollback`): taken before anything runs, put back in one place.
         let rolled = rollback::Rollback::take(self);
+        let rolled = if replaces_project(id) { rolled.for_replacement(self) } else { rolled };
         // A save keeps the plugins' own state in the open project too, before the snapshot the
         // command is compared with: what is saved is no edit, but later undo steps, copies and
         // saves start from it.

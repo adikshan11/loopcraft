@@ -1206,6 +1206,7 @@ pub enum InputSource {
 }
 
 impl InputSource {
+    /// Reads the `source` parameter: none, `typing`, or `midi` with a channel from 0 to 15 and an optional port. Anything else is an error.
     pub(crate) fn from_params(p: &Value) -> Result<Option<Self>> {
         match p.get("source").map(Value::as_str) {
             None => Ok(None),
@@ -1227,7 +1228,7 @@ impl InputSource {
 }
 
 /// A physical key keeps its sounding pitch until release, even when the highlighted scale changes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct InputKeys(Vec<(InputSource, u8, u8)>);
 
 impl InputKeys {
