@@ -95,7 +95,7 @@ fn writes_into_folder(id: &str, params: &Value) -> bool {
         return false;
     }
     let text = |key: &str| params.get(key).filter(|v| !v.is_null()).and_then(Value::as_str);
-    let format = text("format").unwrap_or_else(|| match id {
+    let format = text("format").unwrap_or(match id {
         "file.exportFlac" => "flac",
         "file.exportMp3" => "mp3",
         "file.exportOgg" => "ogg",

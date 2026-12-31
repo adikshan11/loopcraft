@@ -447,6 +447,9 @@ pub struct Session {
     /// restores the previous roots before a frame starts the capture. Cleared once the take is kept
     /// and Record is off.
     pub(crate) record_roots: Vec<Vec<std::path::PathBuf>>,
+    /// The desktop has a take open: its capture is still to be committed, so the pins stay even when Record
+    /// is off and playback has stopped (a stop that disarms can come before the desktop ends the take).
+    pub(crate) take_open: bool,
     pub project: Arc<Project>,
     /// Earlier states, oldest first, each with the label of the command that left it and whether
     /// that step put playlist tracks elsewhere: an undo or redo of such a step disarms the armed
@@ -570,6 +573,7 @@ impl Session {
             read_roots: None,
             write_roots: None,
             record_roots: Vec::new(),
+            take_open: false,
             renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
             project,
             pattern_ids: Arc::default(),
@@ -1358,7 +1362,7 @@ impl Session {
         let started = started_playback || audio_switched_on || (recording && !(audio_before && armed_before));
         // Pins last while Record is armed or playback runs (a marker may arm it). Once both have stopped, a
         // take that never came holds nothing, so a later request is not checked against this one's folders.
-        if !self.live.armed && !playing {
+        if !self.live.armed && !playing && !self.take_open {
             self.record_roots.clear();
         }
         if !started || (self.read_roots.is_none() && self.write_roots.is_none()) {
@@ -1372,6 +1376,12 @@ impl Session {
             (self.record_audio, self.live.armed, self.song_mode) = (audio_before, armed_before, song_before);
             self.sync();
         })
+    }
+
+    /// Tells the session that a take is open in the desktop (`true`) or has been ended (`false`). An open take's
+    /// pinned folders stay until it is committed, so a command that stops it cannot leave it unchecked.
+    pub fn set_take_open(&mut self, open: bool) {
+        self.take_open = open;
     }
 
     /// Why a requested half speed is temporarily inactive, if it is.

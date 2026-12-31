@@ -1195,6 +1195,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A bridged `file.open` during a confined take that is still open in the desktop: the take is kept where it
+    /// was recorded, not committed under the opened project. Each stop comes first: with `disarm_on_stop` the stop
+    /// turns Record off, and the pins must still hold until the desktop ends the take.
+    #[test]
+    fn a_bridged_open_during_a_take_keeps_it_refused_at_its_folder() {
+        for disarm in [false, true] {
+            let (mut s, dir) = session(if disarm { "open-during-take-disarm" } else { "open-during-take" });
+            crate::scope::isolate();
+            let (inside, other) = (dir.join("inside"), dir.join("other"));
+            std::fs::create_dir_all(&inside).unwrap();
+            std::fs::create_dir_all(&other).unwrap();
+            let elsewhere = other.join("b.loopproj");
+            Session::default().execute("file.saveAs", &json!({"path": elsewhere.to_str().unwrap()})).unwrap();
+            s.execute("options.disarmOnStop", &json!({"on": disarm})).unwrap();
+            s.record_audio = true;
+            s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
+            s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&inside)).unwrap());
+            s.pin_record_roots(std::slice::from_ref(&inside)).unwrap();
+            s.live.armed = true;
+            s.set_take_open(true);
+            s.execute("transport.stop", &json!({})).unwrap();
+            assert_eq!(!s.live.armed, disarm, "the stop turns Record off only with disarm_on_stop");
+            s.execute("file.open", &json!({"path": elsewhere.to_str().unwrap()})).unwrap();
+            assert!(!s.record_roots.is_empty(), "the pins hold while the take is open (disarm {disarm})");
+            assert!(s.take_folder_refused(), "the take has no folder in the opened project (disarm {disarm})");
+            s.set_take_open(false);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// Each confined request's take keeps its own folders: a later request that pins a wider folder does
     /// not replace the earlier pin. A replacement would accept a recordings folder outside the first
     /// request's folder; here it is refused, and both sets stay pinned.

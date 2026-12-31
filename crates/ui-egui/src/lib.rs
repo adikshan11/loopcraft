@@ -995,6 +995,8 @@ impl LoopcraftApp {
     /// Ends the take and keeps what it captured in the playlist: the channels the input
     /// settings pick, moved earlier by the round trip ([`recording`]).
     fn end_take(&mut self) {
+        // Ended before the commit: the pins are checked by it and by `take_folder_refused` as they stand.
+        self.session.set_take_open(false);
         let (Some(pos), Some(recorder)) = (self.take.take(), self.recorder.as_mut()) else { return };
         let (waited, stopped, saved) = (std::mem::take(&mut self.waited), recorder.stop(), loopcraft_engine::prefs::stored());
         let kept = stopped.and_then(|mut file| {
@@ -1065,6 +1067,7 @@ impl LoopcraftApp {
         if std::mem::take(&mut self.session.live.cancelled)
             && let (Some(_), Some(recorder)) = (self.take.take(), self.recorder.as_mut())
         {
+            self.session.set_take_open(false);
             let _ = recorder.stop();
         }
         self.follow_input();
@@ -1101,6 +1104,7 @@ impl LoopcraftApp {
                         pos = f64::from(from);
                     }
                     (self.take, self.waited) = (Some(pos), waiting);
+                    self.session.set_take_open(true);
                     (self.rec.started, self.rec.lap, self.rec.whole, self.rec.clipped) = (self.now, lap, explicit.is_none(), false);
                 }
                 Err(e) => self.status = format!("Audio recording did not start: {e}. Choose an input under Options > Audio settings"),
