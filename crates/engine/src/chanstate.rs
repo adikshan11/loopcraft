@@ -121,12 +121,17 @@ mod tests {
         crate::test_plugins::install();
         let dir = std::env::temp_dir().join(format!("loopcraft-chanstate-settle-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("knobs.clap"), b"").unwrap();
+        // The project lives in `project/` and holds the plugin; the state file sits in `states/`. A relative path must settle
+        // onto the project folder, not the state's, so only the project folder's plugin is the right one.
+        let (project, states) = (dir.join("project"), dir.join("states"));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&states).unwrap();
+        std::fs::write(project.join("knobs.clap"), b"").unwrap();
         let hosted = loopcraft_project::Hosted { path: "knobs.clap".into(), id: "knobs".into(), name: "KNOBS".into(), uid: 9413, ..Default::default() };
         let state = Channel { plugin: loopcraft_project::Plugin::of_hosted(hosted, true), ..Channel::default() };
-        let path = dir.join("knobs.loopchan");
+        let path = states.join("knobs.loopchan");
         std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
-        let mut s = Session { path: Some(dir.join("song.loopproj").to_str().unwrap().to_string()), ..Session::default() };
+        let mut s = Session { path: Some(project.join("song.loopproj").to_str().unwrap().to_string()), ..Session::default() };
         s.execute("channel.add", &json!({"kind": "pluck"})).unwrap();
         let roots = || Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
         s.read_roots = roots();
@@ -137,6 +142,11 @@ mod tests {
         assert_ne!(settled, "knobs.clap", "the settled path is not the relative one");
         let hosted = s.project.channels[s.channel].plugin.hosted.clone();
         assert_eq!(hosted.as_ref().map(|h| h.path.as_str()), Some(settled.as_str()), "the plugin is settled onto the project folder");
+        assert!(
+            crate::test_plugins::loaded().contains(&settled),
+            "the renderer loaded the settled path, not the state's folder: {:?}",
+            crate::test_plugins::loaded()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

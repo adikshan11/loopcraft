@@ -460,8 +460,16 @@ fn arm(s: &mut Session, p: &Value) -> Result<Value> {
     // Only a take that records audio writes to a folder, so a MIDI or automation arm is not pinned (and not refused).
     let marker = flag(p, "marker")?.unwrap_or(false);
     s.live.armed = next;
-    if let Some(folders) = s.playback_grants.clone().filter(|_| marker && next && !was && s.record_audio) {
-        s.pin_record_roots(&folders)?;
+    if !next {
+        s.marker_grants = None;
+    }
+    if let Some(folders) = s.playback_grants.clone().filter(|_| marker && next && !was) {
+        if s.record_audio {
+            s.pin_record_roots(&folders)?;
+        } else {
+            // A MIDI or automation arm records no audio, so it pins nothing now: the folders wait for audio to be enabled.
+            s.marker_grants = Some(folders);
+        }
     }
     if s.live.armed && !was && play && !s.with_renderer(|r| r.playing) {
         // The renderer hears that Record is armed before it starts, so a count-in or a wait happens.

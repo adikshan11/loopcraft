@@ -85,7 +85,7 @@ fn open(s: &mut Session, id: &str) -> Result<Value> {
     if s.read_roots.is_some() && !starts_confined(id) {
         return Err(Error::BadParam(format!("a confined session cannot start the '{}' template: it records", template.title)));
     }
-    start(s, template);
+    start(s, template)?;
     Ok(Value::Null)
 }
 

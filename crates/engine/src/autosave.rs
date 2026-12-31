@@ -17,6 +17,8 @@ use crate::{Error, Result, Session};
 
 pub const COMMANDS: &[Command] = &[
     no_history(cmd("file.recover", "Recover unsaved work", "", "", "", |s, _| {
+        // Refused before the copy pointers move: a refused recovery keeps the copy it had, path and all.
+        s.check_replacement()?;
         let path = s.recovery_copy();
         let project = path.as_deref().and_then(read).ok_or_else(|| Error::NotFound("nothing to recover".into()))?;
         // The copy being recovered stays on disk, even when this session wrote it.

@@ -205,17 +205,48 @@ fn record_replacer(id: &str, replaced: bool) {
     }
 }
 
-/// What playback can reach: the markers, the loop, whether it plays, song mode, the audio-record setting, the seeks that
-/// moved the song position and a queued jump. Playback itself advances the position, so the position is not compared.
-#[derive(Clone, Debug, PartialEq)]
+/// What playback can reach: the project as the command found it (any change makes a new one, so a clip or song length
+/// counts), the loop, whether it plays, song mode, the audio-record setting, the seeks that moved the song position and the
+/// queued jump with where it goes. Playback itself advances the position, so the position is not compared.
+#[derive(Clone)]
 struct Reach {
-    markers: Vec<loopcraft_project::Marker>,
+    project: Arc<Project>,
     loop_range: Option<(u32, u32)>,
     playing: bool,
     song_mode: bool,
     record_audio: bool,
     seeks: u64,
-    jump_pending: bool,
+    jump: Option<(f64, f64)>,
+}
+
+impl PartialEq for Reach {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.project, &other.project)
+            && self.loop_range == other.loop_range
+            && self.playing == other.playing
+            && self.song_mode == other.song_mode
+            && self.record_audio == other.record_audio
+            && self.seeks == other.seeks
+            && self.jump == other.jump
+    }
+}
+
+/// The folders both lists cover, sorted: a folder of one that lies inside a folder of the other is kept, so a parent and
+/// its subfolder cover the subfolder.
+fn overlap(held: &[std::path::PathBuf], granted: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    let mut both: Vec<std::path::PathBuf> = Vec::new();
+    for g in granted {
+        for h in held {
+            if g.starts_with(h) {
+                both.push(g.clone());
+            } else if h.starts_with(g) {
+                both.push(h.clone());
+            }
+        }
+    }
+    both.sort();
+    both.dedup();
+    both
 }
 
 /// What the commands of one gesture share: the command and its `drag`.
@@ -530,6 +561,8 @@ pub struct Session {
     pub(crate) project_replaced: bool,
     /// Set by `replace_project` and read by `run`: a confined replacement met an open or armed take and was refused.
     pub(crate) replacement_refused: bool,
+    /// The folders a marker arm of Record kept while it recorded no audio: the take that audio starts later is pinned to them.
+    pub(crate) marker_grants: Option<Vec<std::path::PathBuf>>,
     /// The write folders of the last confined command that ran while playback was running or started it. A take that
     /// playback starts later (a record marker the song passes, a queued jump it lands on) is pinned to these, so it
     /// commits only inside what that command was granted. An unconfined command that starts or stops playback clears it.
@@ -667,6 +700,7 @@ impl Session {
             take_dir: None,
             project_replaced: false,
             replacement_refused: false,
+            marker_grants: None,
             playback_grants: None,
             renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
             project,
@@ -1167,10 +1201,11 @@ impl Session {
     /// repaired in it and which of its samples did not load. Refused with an error while a take is open or armed (see
     /// `check_replacement`), before anything changes.
     pub(crate) fn replace_project(&mut self, mut project: Project, path: Option<String>) -> Result<Vec<String>> {
-        self.project_replaced = true;
         // The one guard for every way a project is replaced (a command, a template, a demo, a recent file, a bounced
-        // request), before anything below stops playback, cancels placing jobs or clears the recovery copy.
+        // request), before anything below stops playback, cancels placing jobs or clears the recovery copy. A refusal is
+        // not a replacement: nothing is marked as replaced.
         self.check_replacement()?;
+        self.project_replaced = true;
         // The plugin files are settled once, where the project comes in: a relative one is taken from the folder the
         // project came from. Denials belong to the project they were made in, so a new project starts without any.
         let base = hosting::base_of(path.as_deref());
@@ -1357,9 +1392,9 @@ impl Session {
         self.replacement_refused = false;
         let ran = (cmd.run)(self, params);
         let replaced = std::mem::take(&mut self.project_replaced);
-        record_replacer(id, replaced);
         // `replace_project` refused the replacement before it changed anything (see there); the command that asked fails.
         let refused = std::mem::take(&mut self.replacement_refused);
+        record_replacer(id, replaced || refused);
         let ran = if refused { Err(Error::Io(TAKE_PENDING_MESSAGE.into())) } else { ran };
         // Taken before the take check: a refused take puts the song mode back, so the mode the command left is read here.
         let mode_moved = self.song_mode != recording_before.3;
@@ -1569,15 +1604,15 @@ impl Session {
 
     /// What playback can reach now (see [`Reach`]).
     fn reach(&self) -> Reach {
-        let (playing, seeks, jump_pending) = self.with_renderer(|r| (r.playing, r.seek_count(), r.jump_pending()));
+        let (playing, seeks, jump) = self.with_renderer(|r| (r.playing, r.seek_count(), r.jump_target()));
         Reach {
-            markers: self.project.markers.clone(),
+            project: Arc::clone(&self.project),
             loop_range: self.loop_range,
             playing,
             song_mode: self.song_mode,
             record_audio: self.record_audio,
             seeks,
-            jump_pending,
+            jump,
         }
     }
 
@@ -1588,21 +1623,26 @@ impl Session {
     /// unconfined command that starts or stops playback forgets them.
     fn remember_playback_grants(&mut self, reach_before: &Reach) {
         let playing = self.with_renderer(|r| r.playing);
+        // Playback that is not running (a command stopped it, confined or not) takes its grants with it.
+        if !playing {
+            self.playback_grants = None;
+            return;
+        }
         let confined = self.read_roots.is_some() || self.write_roots.is_some();
         if !confined {
-            if playing != reach_before.playing {
+            if !reach_before.playing {
                 self.playback_grants = None;
             }
             return;
         }
-        if !(playing || reach_before.playing) || self.reach() == *reach_before {
+        if self.reach() == *reach_before {
             return;
         }
         let granted = self.write_roots.as_ref().map(|roots| roots.write().to_vec()).unwrap_or_default();
         // A command that starts playback begins a new one: its folders are taken fresh, not narrowed by an earlier playback.
         let held = if reach_before.playing { self.playback_grants.take() } else { None };
         self.playback_grants = Some(match held {
-            Some(held) => granted.into_iter().filter(|folder| held.contains(folder)).collect(),
+            Some(held) => overlap(&held, &granted),
             None => granted,
         });
     }
@@ -1625,6 +1665,21 @@ impl Session {
         // take that never came holds nothing, so a later request is not checked against this one's folders.
         if !self.live.armed && !playing && !self.take_open {
             self.record_roots.clear();
+        }
+        // Folders a marker arm kept while it recorded no audio pin the take that audio starts now, from the desktop or a
+        // confined request alike. Record going off forgets them.
+        let marker_folders = if started { self.marker_grants.take() } else { None };
+        if !self.live.armed {
+            self.marker_grants = None;
+        }
+        if let Some(folders) = marker_folders {
+            let pinned = self.pin_record_roots(&folders).inspect_err(|_| {
+                (self.record_audio, self.live.armed, self.song_mode) = (audio_before, armed_before, song_before);
+            });
+            if pinned.is_ok() {
+                self.take_dir = self.recordings_dir().ok();
+            }
+            return pinned;
         }
         if !started {
             return Ok(());
@@ -1927,10 +1982,25 @@ pub(crate) mod test_plugins {
         }
     }
 
+    /// The plugin paths the stand-in loader was asked for, in order. Tests check which path a load really used.
+    static LOADED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    /// The paths the stand-in loader has been asked to load so far.
+    pub(crate) fn loaded() -> Vec<String> {
+        LOADED.lock().map(|paths| paths.clone()).unwrap_or_default()
+    }
+
     struct Loads;
     impl Loader for Loads {
-        /// Loads the stand-in for the known test plugin ids, and fails any other.
+        /// Loads the stand-in for the known test plugin ids, and fails any other. A path that is not absolute is refused, so
+        /// a load that never settled its path fails here.
         fn load(&self, entry: &Hosted, _: &[u8], _: f32, _: usize) -> std::result::Result<Box<dyn hosted::Plugin>, String> {
+            if !std::path::Path::new(&entry.path).is_absolute() {
+                return Err(format!("unsettled plugin path {}", entry.path));
+            }
+            if let Ok(mut paths) = LOADED.lock() {
+                paths.push(entry.path.clone());
+            }
             // Only these: every other plugin of the engine's tests still fails to load.
             match entry.id.as_str() {
                 "knobs" => Ok(Box::new(Stand(true))),

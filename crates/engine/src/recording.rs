@@ -1876,9 +1876,9 @@ mod tests {
         s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
         s.execute("transport.seek", &json!({"tick": 200})).unwrap();
         assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the earlier playback grants the narrow folder");
-        // A confined stop ends that playback: its folders stay what they were, narrowed by nothing new.
+        // A confined stop ends that playback, so the grants it gave go with it.
         s.execute("transport.stop", &json!({})).unwrap();
-        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the stop keeps the folders it was given");
+        assert_eq!(s.playback_grants, None, "a stop forgets the grants of the playback it ended");
         // A new playback under wider folders takes both: the earlier narrow set does not narrow it.
         s.write_roots = Some(Roots::new(&[], &[inside.clone(), outside.clone()]).unwrap());
         s.execute("transport.play", &json!({})).unwrap();
@@ -1887,6 +1887,33 @@ mod tests {
         let mut both = vec![inside.canonicalize().unwrap(), outside.canonicalize().unwrap()];
         both.sort();
         assert_eq!(granted, both, "a command that starts playback takes its own folders");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Covered paths intersect: a held parent and a granted subfolder keep the subfolder, in either order.
+    #[test]
+    fn a_grant_intersects_by_covered_paths_so_a_subfolder_survives_a_wider_parent() {
+        let parent = PathBuf::from("/loopcraft-grant/a");
+        let child = PathBuf::from("/loopcraft-grant/a/b");
+        assert_eq!(crate::overlap(std::slice::from_ref(&parent), std::slice::from_ref(&child)), vec![child.clone()]);
+        assert_eq!(crate::overlap(std::slice::from_ref(&child), std::slice::from_ref(&parent)), vec![child]);
+    }
+
+    /// A marker arm with audio off pins nothing and keeps the folders it was armed under; enabling audio later, from an
+    /// unconfined desktop request, pins them.
+    #[test]
+    fn a_marker_arm_with_audio_off_keeps_its_folders_until_audio_is_enabled() {
+        let (mut s, dir, inside, _outside) = marker_song("marker-midi-then-audio");
+        s.record_audio = false;
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        s.execute("transport.seek", &json!({"tick": 200})).unwrap();
+        s.write_roots = None;
+        assert!(play_past_record(&mut s), "the record marker arms");
+        assert!(s.record_roots.is_empty(), "no audio is recorded, so nothing is pinned");
+        assert_eq!(s.marker_grants, Some(vec![inside.canonicalize().unwrap()]), "the arm keeps the folders it was given");
+        s.execute("options.recordAudio", &json!({"on": true})).unwrap();
+        assert!(s.record_roots.concat().contains(&inside.canonicalize().unwrap()), "enabling audio pins the kept folders");
+        assert_eq!(s.marker_grants, None, "a pinned take holds its folders, nothing is kept twice");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

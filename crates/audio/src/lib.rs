@@ -1203,9 +1203,10 @@ impl Renderer {
         self.seeks
     }
 
-    /// Whether a jump is queued for its line and has not been made yet.
-    pub fn jump_pending(&self) -> bool {
-        self.jump.is_some()
+    /// The jump queued for its line and not yet made, as (the line, where it goes): a new jump queued while one waits
+    /// replaces it.
+    pub fn jump_target(&self) -> Option<(f64, f64)> {
+        self.jump
     }
 
     /// Moves the song position to `tick` (clamped to zero), releasing the notes that sound and counting the seek.
