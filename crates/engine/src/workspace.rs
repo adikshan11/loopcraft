@@ -172,8 +172,9 @@ impl Options {
     /// A hand-edited file cannot ask for a thousand backups or name plugins that do not exist.
     pub(crate) fn clamped(mut self) -> Self {
         self.backups_keep = self.backups_keep.min(MAX_BACKUPS);
+        // A folder too long to keep is dropped, not cut short: a cut path can name another folder that no grant covers.
         if self.backup_folder.chars().count() > MAX_PATH {
-            self.backup_folder = self.backup_folder.chars().take(MAX_PATH).collect();
+            self.backup_folder.clear();
         }
         for kinds in [&mut self.favorite_plugins, &mut self.hidden_plugins] {
             kinds.retain(|id| PluginKind::from_id(id).is_some());

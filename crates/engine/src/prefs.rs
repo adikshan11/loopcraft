@@ -1063,6 +1063,12 @@ pub(crate) fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let stored_scripts = confined.then(|| s.prefs().script_shortcuts);
     fields.extend(given.clone());
     let mut prefs = s.clamp_prefs(serde_json::from_value::<Prefs>(merged).map_err(|e| Error::BadParam(e.to_string()))?);
+    // A backup folder the clamp would change is refused, not saved under another name: the folder checked is the one kept.
+    if let Some(folder) = given.get("backup_folder").and_then(Value::as_str)
+        && prefs.workspace.backup_folder != folder
+    {
+        return Err(Error::BadParam("backup_folder is longer than 1024 characters: name a shorter folder".into()));
+    }
     if let Some(scripts) = stored_scripts {
         prefs.script_shortcuts = scripts;
         // A command shortcut that a hidden script holds would make the next load drop that script's binding.
@@ -1322,6 +1328,23 @@ pub(crate) mod tests {
     use super::*;
 
     /// A confined clamp leaves every script's shortcut as it is, found or not: the clamp that prunes
+    /// A backup folder the clamp would cut is refused by `options.set`, and nothing changes. A folder at the limit is kept
+    /// as it was given. The clamp itself drops a stored folder that is too long, never cuts it to another path.
+    #[test]
+    fn a_backup_folder_the_clamp_would_cut_is_refused() {
+        let mut s = Session::default();
+        let before = s.prefs();
+        let long = format!("/tmp/{}", "x".repeat(1100));
+        assert!(matches!(s.execute("options.set", &json!({"backup_folder": long})), Err(Error::BadParam(why)) if why.contains("1024")));
+        assert_eq!(s.prefs(), before, "a refused folder changes nothing");
+        let at_limit = format!("/tmp/{}", "x".repeat(1024 - 5));
+        s.execute("options.set", &json!({"backup_folder": at_limit})).unwrap();
+        assert_eq!(s.prefs().workspace.backup_folder.chars().count(), 1024);
+        s.execute("options.set", &json!({"backup_folder": ""})).unwrap();
+        let stored = Prefs { workspace: crate::workspace::Options { backup_folder: "y".repeat(1025), ..Default::default() }, ..Prefs::default() };
+        assert_eq!(stored.clamped().workspace.backup_folder, "", "a stored folder too long to keep is dropped");
+    }
+
     /// unknown scripts looks in the scripts folder, which the grants do not cover.
     #[test]
     fn a_confined_clamp_keeps_every_script_shortcut() {

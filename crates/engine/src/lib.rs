@@ -46,6 +46,7 @@ pub mod prefs;
 pub mod presets;
 pub mod recopts;
 pub mod recording;
+mod rollback;
 mod routing;
 pub mod scope;
 pub mod scripts;
@@ -502,7 +503,7 @@ pub struct Session {
     redo: Vec<HistoryStep>,
     /// Installed plugins whose files a confined session's grants did not cover: they stay out of the renderers'
     /// copy of the project for this session, also when a later command runs without the grants.
-    denied_hosts: std::collections::BTreeSet<String>,
+    denied_hosts: std::collections::BTreeSet<u64>,
     /// Project files (samples, soundfonts, impulse responses) a confined session's grants did not cover. A later load
     /// that is not confined (a take's commit, say) does not read them either, for this session.
     denied_files: std::collections::BTreeSet<String>,
@@ -737,47 +738,39 @@ impl Session {
         Arc::new(heard)
     }
 
-    /// Whether `hosts` loads `hosted` as the grants resolve it: the copies are matched by the file a renderer
-    /// loaded (see [`Session::resolve_hosted`]), not by the name the project stores.
+    /// Whether `hosts` loads `hosted`: the copies are matched by the file they load, which the project stores as settled
+    /// (see [`crate::hosting::settle_path`]), so the stored path is the one a renderer plays.
     fn loaded_as(&self, hosts: &loopcraft_audio::Hosts, hosted: &loopcraft_project::Hosted) -> bool {
-        let mut loaded = hosted.clone();
-        self.resolve_hosted(&mut loaded);
-        hosts.plays(&loaded)
+        hosts.plays(hosted)
     }
 
-    /// Makes `plugin` the copy a renderer loads. One the read grants do not cover, and that no renderer already
-    /// plays (`played`), is taken out of it; the others load the file the grants resolve.
+    /// Makes `plugin` the copy a renderer loads. A confined session takes out one its read grants do not cover now
+    /// (the grants decide what it may read at each request). An unconfined one takes out one whose denial a confined
+    /// session remembered for its instance (see `denied_hosts`). Neither takes out a copy a renderer already plays.
     fn heard_plugin(&self, plugin: &mut Plugin, played: &dyn Fn(&Plugin) -> bool) {
-        let denied = plugin.hosted.as_ref().is_some_and(|hosted| self.denied_hosts.contains(&hosted.path))
-            || self.read_roots.as_ref().is_some_and(|roots| unreadable_plugin(roots, plugin));
+        let denied = match &self.read_roots {
+            Some(roots) => unreadable_plugin(roots, plugin),
+            None => plugin.hosted.as_ref().is_some_and(|hosted| self.denied_hosts.contains(&hosted.uid)),
+        };
         if denied && !played(plugin) {
             plugin.hosted = None;
-            return;
-        }
-        if let Some(hosted) = plugin.hosted.as_mut() {
-            self.resolve_hosted(hosted);
         }
     }
 
-    /// Sets `hosted`'s path to the file the read grants resolve it to: the absolute path a loader opens, never a
-    /// bare name a system loader could look up elsewhere. Without grants, or a path they do not resolve, it stays.
-    /// The project keeps the stored path; a renderer's copy is matched against this resolved one.
-    pub(crate) fn resolve_hosted(&self, hosted: &mut loopcraft_project::Hosted) {
-        let Some(roots) = self.read_roots.as_ref().filter(|_| !hosted.path.is_empty()) else { return };
-        if let Some(path) = roots.check(std::path::Path::new(&hosted.path), Access::Read).ok().and_then(|path| path.to_str().map(str::to_string)) {
-            hosted.path = path;
-        }
-    }
-
-    /// Remembers the installed plugins a confined session's grants do not cover (see `denied_hosts`). A denial lasts
-    /// only while its plugin is in the project, and lifts once the grants cover the file again.
+    /// Remembers the denials of a confined session, per plugin instance (see `denied_hosts`). A denial lasts while its
+    /// instance is in the project, and is lifted when the grants in force cover its file again.
     fn remember_denied_hosts(&mut self) {
-        let installed: Vec<String> = self.project.hosted().filter(|hosted| !hosted.path.is_empty()).map(|hosted| hosted.path.clone()).collect();
-        self.denied_hosts.retain(|path| installed.contains(path));
+        let installed: Vec<(u64, String)> =
+            self.project.hosted().filter(|hosted| !hosted.path.is_empty()).map(|hosted| (hosted.uid, hosted.path.clone())).collect();
+        self.denied_hosts.retain(|uid| installed.iter().any(|(id, _)| id == uid));
         let Some(roots) = self.read_roots.as_ref() else { return };
-        self.denied_hosts.retain(|path| unreadable_path(roots, path));
-        let denied: Vec<String> = installed.into_iter().filter(|path| unreadable_path(roots, path)).collect();
-        self.denied_hosts.extend(denied);
+        for (uid, path) in &installed {
+            if unreadable_path(roots, path) {
+                self.denied_hosts.insert(*uid);
+            } else {
+                self.denied_hosts.remove(uid);
+            }
+        }
     }
 
     /// `project` as any renderer may hear it: for a confined session, a copy without the installed plugins
@@ -895,10 +888,9 @@ impl Session {
     /// reverb's impulse response) that isn't in the bank yet. Missing or unreadable files stay
     /// silent (a reverb plays its synthesised space) and are reported, never fatal.
     pub(crate) fn load_samples(&mut self) -> Vec<String> {
+        // (A denied file stays denied for the project it was denied in: `replace_project` clears the denials, and
+        // an undo back to a project that names it does not lift one. A grant that covers it lifts it, in `load_files`.)
         let project = self.project.clone();
-        // A denied file the project no longer names is forgotten.
-        let named: std::collections::BTreeSet<String> = project.plugins().flat_map(|plugin| plugin.files()).map(|path| path.to_string()).collect();
-        self.denied_files.retain(|path| named.contains(path));
         self.load_files(project.plugins())
     }
 
@@ -911,10 +903,16 @@ impl Session {
             if if font { self.bank.fonts.contains_key(path) } else { self.bank.contains_key(path) } || !tried.insert((path, font)) {
                 continue;
             }
-            // A file the grants refused stays unread for this session, also when this load is not confined.
+            // A file the grants refused stays unread for this project, also when this load is not confined. A confined
+            // load whose grants read it now lifts the denial first.
             if self.denied_files.contains(path) {
-                problems.push(format!("{path}: outside the agent's file grants, so it is not loaded"));
-                continue;
+                let readable = self.read_roots.as_ref().is_some_and(|roots| roots.check(std::path::Path::new(path), Access::Read).is_ok());
+                if readable {
+                    self.denied_files.remove(path);
+                } else {
+                    problems.push(format!("{path}: outside the agent's file grants, so it is not loaded"));
+                    continue;
+                }
             }
             if let Err(e) = self.check_read(std::path::Path::new(path)) {
                 if self.read_roots.is_some() {
@@ -1115,6 +1113,14 @@ impl Session {
     /// Replaces the project (new, open): clears history and stops playback. Returns what had to be
     /// repaired in it and which of its samples did not load.
     pub(crate) fn replace_project(&mut self, mut project: Project, path: Option<String>) -> Vec<String> {
+        // The plugin files are settled once, where the project comes in: a relative one is taken from the folder the
+        // project came from. Denials belong to the project they were made in, so a new project starts without any.
+        let base = path.as_deref().map(std::path::Path::new).and_then(std::path::Path::parent).map(std::path::Path::to_path_buf);
+        for hosted in project.hosted_mut() {
+            hosted.path = hosting::settle_path(base.as_deref(), &hosted.path);
+        }
+        self.denied_hosts.clear();
+        self.denied_files.clear();
         // Whatever the project came from, it is held to what the commands keep true of it.
         let mut warnings = project.sanitise();
         autoedit::restore_placement_modes(&mut project);
@@ -1252,6 +1258,9 @@ impl Session {
     /// start, rolls the project, the selection and the armed track back to how they were.
     fn run(&mut self, id: &str, params: &Value) -> Result<Value> {
         let cmd = COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
+        // Everything a refused command may change beyond the project, the selection, the history and the playhead
+        // (see `rollback`): taken before anything runs, put back in one place.
+        let rolled = rollback::Rollback::take(self);
         // A save keeps the plugins' own state in the open project too, before the snapshot the
         // command is compared with: what is saved is no edit, but later undo steps, copies and
         // saves start from it.
@@ -1276,9 +1285,11 @@ impl Session {
         // may not keep fails here, inside this command, so the rollback below undoes the whole of it.
         let recording_before = (self.record_audio, self.live.armed, self.with_renderer(|r| r.playing), self.song_mode);
         let markers_before = self.record_markers();
-        let loop_before = self.loop_range;
         // The playhead goes back too: a mode switch moves it to the start, which a refused take must not keep.
         let playhead_before = (self.live.start, self.with_renderer(|r| r.pos_ticks()));
+        // The range playback loops in, as the playhead found it: a loop the user set or a loop marker ahead of it,
+        // so removing a marker or moving one counts as well as changing the loop the user set.
+        let loop_before = (playhead_before.1, self.looped(playhead_before.1));
         // The undo and redo steps go back too: a refused step (an undo or redo that restores a record marker) must not keep the step it took.
         let history_before = (self.undo.clone(), self.redo.clone(), self.dirty);
         // A command may save preferences before a confined refusal undoes it: they go back too.
@@ -1309,6 +1320,7 @@ impl Session {
             // command made or moved before it failed. A save that failed stored nothing either.
             (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (unstored, selected, armed);
             self.pattern_ids = pattern_ids;
+            rolled.restore(self);
             let (undo, redo, dirty) = history_before;
             (self.undo, self.redo) = (undo, redo);
             // A refused step (an undo or redo) that marked the project unsaved leaves it as it was. A script that
@@ -1492,7 +1504,7 @@ impl Session {
         &mut self,
         before: (bool, bool, bool, bool),
         markers_before: Vec<loopcraft_project::Tick>,
-        loop_before: Option<(u32, u32)>,
+        loop_before: (f64, Option<(u32, u32)>),
     ) -> Result<()> {
         let (audio_before, armed_before, playing_before, song_before) = before;
         let recording = self.record_audio && self.live.armed;
@@ -1511,9 +1523,11 @@ impl Session {
         let markers = self.record_markers();
         let marker_added = self.record_audio && playing && !armed_before && markers.iter().any(|tick| !markers_before.contains(tick));
         let entered_song = !song_before && self.song_mode && self.record_audio && playing && !armed_before && !markers.is_empty();
-        // A loop change during such playback can bring a record marker into reach (one outside the loop plays once the
-        // loop is cleared): it starts a take as a marker the song reaches does.
-        let loop_reaches = self.loop_range != loop_before && self.record_audio && playing && !armed_before && self.song_mode && !markers.is_empty();
+        // A change of the range playback loops in, from the user's loop or a loop marker (added, moved or removed),
+        // during such playback can bring a record marker into reach (one outside the loop plays once the loop is
+        // cleared): it starts a take as a marker the song reaches does. Compared at the tick the command started on.
+        let (loop_tick, loop_was) = loop_before;
+        let loop_reaches = self.looped(loop_tick) != loop_was && self.record_audio && playing && !armed_before && self.song_mode && !markers.is_empty();
         let started = started_playback || audio_switched_on || marker_added || entered_song || loop_reaches || (recording && !(audio_before && armed_before));
         // Pins last while Record is armed or playback runs (a marker may arm it). Once both have stopped, a
         // take that never came holds nothing, so a later request is not checked against this one's folders.
@@ -1632,19 +1646,22 @@ mod heard_plugin_tests {
     use super::*;
     use loopcraft_project::Hosted;
 
-    /// The renderers hear a plugin by the absolute file its read grants resolve, not by a stored name a system loader
-    /// could look up elsewhere.
+    /// A relative plugin path is settled once, where its project comes in: the project keeps the file it names, and a
+    /// renderer hears the same file, with grants or without them (the grants decide what may be read, not the path).
     #[test]
-    fn a_plugin_is_heard_by_its_resolved_absolute_path() {
+    fn a_relative_plugin_path_is_settled_where_the_project_comes_in() {
         let cwd = std::env::current_dir().unwrap();
-        let roots = craft_mcp::roots::Roots::required(std::slice::from_ref(&cwd), std::slice::from_ref(&cwd)).unwrap();
-        let mut s = Session::default().with_read_roots(roots);
-        let hosted = Hosted { path: "Cargo.toml".into(), id: "synth".into(), name: "SYNTH".into(), uid: 3, ..Hosted::default() };
-        s.edit().channels[0].plugin = loopcraft_project::Plugin::of_hosted(hosted, true);
-        let heard = s.heard_project();
-        let path = heard.hosted().next().map(|h| h.path.clone()).unwrap_or_default();
-        assert!(std::path::Path::new(&path).is_absolute() && path.ends_with("Cargo.toml"), "{path}");
-        assert_eq!(s.project.hosted().next().map(|h| h.path.as_str()), Some("Cargo.toml"), "the project keeps the stored name");
+        let settled = cwd.join("Cargo.toml").to_string_lossy().into_owned();
+        for read in [Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&cwd), std::slice::from_ref(&cwd)).unwrap()), None] {
+            let mut s = Session::default();
+            s.read_roots = read;
+            let mut project = (*s.project).clone();
+            let hosted = Hosted { path: "Cargo.toml".into(), id: "synth".into(), name: "SYNTH".into(), uid: 3, ..Hosted::default() };
+            project.channels[0].plugin = loopcraft_project::Plugin::of_hosted(hosted, true);
+            s.replace_project(project, Some(cwd.join("song.loopproj").to_string_lossy().into_owned()));
+            assert_eq!(s.project.hosted().next().map(|h| h.path.clone()), Some(settled.clone()), "the project keeps the settled file");
+            assert_eq!(s.heard_project().hosted().next().map(|h| h.path.clone()), Some(settled.clone()), "a renderer hears that file");
+        }
     }
 
     /// A plugin the grants refused stays out of the renderers' copy after a sync, also when a later command runs
@@ -1668,17 +1685,56 @@ mod heard_plugin_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An offline render hears a plugin by the same absolute file the renderers load, not the stored name.
+    /// An offline render hears a plugin by the same settled file the renderers load.
     #[test]
-    fn an_offline_render_hears_a_plugin_by_its_resolved_absolute_path() {
+    fn an_offline_render_hears_a_plugin_by_its_settled_path() {
         let cwd = std::env::current_dir().unwrap();
         let roots = craft_mcp::roots::Roots::required(std::slice::from_ref(&cwd), std::slice::from_ref(&cwd)).unwrap();
         let mut s = Session::default().with_read_roots(roots);
+        let mut project = (*s.project).clone();
         let hosted = Hosted { path: "Cargo.toml".into(), id: "synth".into(), name: "SYNTH".into(), uid: 4, ..Hosted::default() };
-        s.edit().channels[0].plugin = loopcraft_project::Plugin::of_hosted(hosted, true);
+        project.channels[0].plugin = loopcraft_project::Plugin::of_hosted(hosted, true);
+        s.replace_project(project, Some(cwd.join("song.loopproj").to_string_lossy().into_owned()));
         let heard = s.hearable(&s.project);
-        let path = heard.hosted().next().map(|h| h.path.clone()).unwrap_or_default();
-        assert!(std::path::Path::new(&path).is_absolute() && path.ends_with("Cargo.toml"), "{path}");
+        assert_eq!(heard.hosted().next().map(|h| h.path.clone()), Some(cwd.join("Cargo.toml").to_string_lossy().into_owned()));
+    }
+
+    /// A bare project file name (no folder) settles a relative plugin path onto the working folder, never onto an empty
+    /// base that would leave the path relative.
+    #[test]
+    fn a_bare_project_name_settles_onto_the_working_folder() {
+        let cwd = std::env::current_dir().unwrap();
+        let mut s = Session::default();
+        let mut project = (*s.project).clone();
+        let hosted = Hosted { path: "Cargo.toml".into(), id: "synth".into(), name: "SYNTH".into(), uid: 5, ..Hosted::default() };
+        project.channels[0].plugin = loopcraft_project::Plugin::of_hosted(hosted, true);
+        s.replace_project(project, Some("song.loopproj".into()));
+        let expected = cwd.join("Cargo.toml").to_string_lossy().into_owned();
+        assert_eq!(s.project.hosted().next().map(|h| h.path.clone()), Some(expected), "settled onto the working folder");
+    }
+
+    /// A denial belongs to the project it was made in: a desktop project replacement (no grants) that brings the same
+    /// plugin instance does not inherit it, because `replace_project` clears the denials.
+    #[test]
+    fn a_denial_does_not_survive_a_project_replacement() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-denial-replaced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (grant, elsewhere) = (dir.join("grant"), dir.join("elsewhere"));
+        std::fs::create_dir_all(&grant).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let file = elsewhere.join("synth.clap");
+        std::fs::write(&file, b"plugin").unwrap();
+        let roots = craft_mcp::roots::Roots::required(std::slice::from_ref(&grant), std::slice::from_ref(&grant)).unwrap();
+        let mut s = Session::default().with_read_roots(roots);
+        let hosted = Hosted { path: file.to_string_lossy().into(), id: "synth".into(), name: "SYNTH".into(), uid: 9, ..Hosted::default() };
+        s.edit().channels[0].plugin = loopcraft_project::Plugin::of_hosted(hosted, true);
+        s.sync();
+        assert_eq!(s.heard_project().hosted().count(), 0, "denied under the grants");
+        s.read_roots = None;
+        let project = (*s.project).clone();
+        s.replace_project(project, None);
+        assert_eq!(s.heard_project().hosted().count(), 1, "the denial ended with the project it was made in");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A project file the confined grants do not cover stays unread for this session: a later load that is not
@@ -1724,6 +1780,30 @@ mod heard_plugin_tests {
         s.edit().channels[0].plugin = loopcraft_project::Plugin::of_hosted(hosted, true);
         s.sync();
         assert_eq!(s.heard_project().hosted().count(), 1, "the grants cover it now, and it is not a denial any more");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A denied sample is read once the grants in force cover it: the denial is re-checked against them before it is kept.
+    #[test]
+    fn a_denied_file_is_read_once_a_grant_covers_it() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-denied-file-lifted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let grant = dir.join("grant");
+        std::fs::create_dir_all(&grant).unwrap();
+        let roots = |folder: &std::path::Path| {
+            craft_mcp::roots::Roots::required(std::slice::from_ref(&folder.to_path_buf()), std::slice::from_ref(&folder.to_path_buf())).unwrap()
+        };
+        let mut s = Session::default().with_read_roots(roots(&grant));
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let file = elsewhere.join("cue.wav");
+        std::fs::write(&file, b"RIFF").unwrap();
+        let outside = file.to_string_lossy().into_owned();
+        let _ = s.execute("channel.add", &json!({"kind": "sampler", "sample": outside}));
+        assert!(s.load_samples().iter().any(|p| p.starts_with(&outside) && p.contains("file grants")), "denied under the first grants");
+        s.read_roots = Some(roots(&dir));
+        let problems = s.load_samples();
+        assert!(!problems.iter().any(|p| p.contains("file grants")), "a grant that covers the file lifts the denial: {problems:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

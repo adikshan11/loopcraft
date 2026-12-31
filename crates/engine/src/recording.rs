@@ -1325,6 +1325,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A refused change keeps the live record options: the saved preferences do not hold a live-only option (punch set
+    /// for this session), and putting the saved ones back must not change it.
+    #[test]
+    fn a_refused_change_keeps_the_live_record_options() {
+        let (mut s, dir) = session("refused-live-record");
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
+        s.execute("options.set", &json!({"record_audio": true, "punch": false})).unwrap();
+        s.record_audio = false;
+        s.execute("transport.play", &json!({})).unwrap();
+        s.record.punch = true;
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        assert!(s.execute("options.set", &json!({"record_audio": true, "backups_keep": 7})).is_err(), "a take outside the write folders is refused");
+        assert!(s.record.punch, "the live punch setting is kept: the saved preferences do not overwrite it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A refused redo keeps the selection and the counters it would have moved: the grouped tracks, the pattern picks,
+    /// the mixer and script counters all stay as they were.
+    #[test]
+    fn a_refused_redo_keeps_the_selection_and_its_counters() {
+        let (mut s, dir) = session("refused-redo-selection");
+        let inside = dir.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
+        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.together = vec![1, 2];
+        s.view.arrange.pattern_picks = Some(vec![0, 1]);
+        s.execute("transport.play", &json!({})).unwrap();
+        s.record_audio = true;
+        let (edits, stepped) = (s.mixer_edits(), s.scripts.stepped);
+        let read = craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+        s.read_roots = Some(read);
+        assert!(s.execute("edit.redo", &json!({})).is_err(), "the restored take has no write folder");
+        assert_eq!((s.together.clone(), s.view.arrange.pattern_picks.clone()), (vec![1, 2], Some(vec![0, 1])), "the selection is kept");
+        assert_eq!((s.mixer_edits(), s.scripts.stepped), (edits, stepped), "the counters are kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A refused clear of a loop keeps the loop it replaced, and the project's markers.
+    #[test]
+    fn a_refused_loop_change_keeps_the_loop_it_replaced() {
+        let (mut s, dir) = session("refused-loop-kept");
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
+        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
+        s.execute("transport.loop", &json!({"start": 0, "end": 240})).unwrap();
+        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
+        s.execute("transport.play", &json!({})).unwrap();
+        s.record_audio = true;
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        assert!(s.execute("transport.clearLoop", &json!({})).is_err(), "refused");
+        assert_eq!(s.loop_range, Some((0, 240)), "the loop it replaced is kept");
+        assert_eq!(s.project.markers.len(), 1, "the project's markers are kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Removing a loop marker during unarmed song playback changes the range playback loops in, so the record marker beyond
+    /// it comes into reach and starts a take: refused where the write folders do not cover it, and the markers stay.
+    #[test]
+    fn a_marker_loop_change_that_reaches_a_record_marker_is_a_take_start() {
+        let (mut s, dir) = session("marker-loop-reaches");
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
+        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
+        s.execute("marker.add", &json!({"kind": "loop", "tick": 0})).unwrap();
+        s.execute("marker.add", &json!({"kind": "loop", "tick": 240})).unwrap();
+        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
+        s.execute("transport.play", &json!({})).unwrap();
+        s.record_audio = true;
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        let loop_end = s.project.markers.iter().position(|m| m.kind == loopcraft_project::MarkerKind::Loop && m.tick == 240).unwrap();
+        assert!(
+            s.execute("marker.remove", &json!({"marker": loop_end})).is_err(),
+            "the record marker the removed loop reached is a take outside the write folders"
+        );
+        assert_eq!(s.project.markers.len(), 3, "the refused removal keeps the marker");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A bridged `file.open` during a confined take that is still open in the desktop: the take is kept where it
     /// was recorded, not committed under the opened project. Each stop comes first: with `disarm_on_stop` the stop
     /// turns Record off, and the pins must still hold until the desktop ends the take.

@@ -235,6 +235,22 @@ fn found(p: &Value) -> Result<Found> {
     }
 }
 
+/// The file a plugin is loaded from, settled once where its path enters a project or the host: a relative path is taken
+/// from the folder `base` names (the folder of the project it came in with), or from the working folder when there is
+/// none. Grants do not change it, so the project, every loaded copy and every save name one file, and a loader is never
+/// given a bare name to look up elsewhere.
+pub(crate) fn settle_path(base: Option<&std::path::Path>, path: &str) -> String {
+    if path.is_empty() || std::path::Path::new(path).is_absolute() {
+        return path.to_string();
+    }
+    // A bare project file name has an empty parent: it names no folder, so the working folder is the base.
+    let base = base.filter(|folder| !folder.as_os_str().is_empty()).map(std::path::Path::to_path_buf);
+    match base.or_else(|| std::env::current_dir().ok()) {
+        Some(base) => base.join(path).to_string_lossy().into_owned(),
+        None => path.to_string(),
+    }
+}
+
 /// Adds the installed plugin `plugin` names: an instrument as a new channel (selected), an
 /// effect on the mixer track `insert`.
 fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
@@ -245,7 +261,15 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
         crate::commands::room_in_rack(s, 1)?;
     }
     let uid = crate::new_uid();
-    let hosted = Hosted { format: found.format, path: found.path, id: found.id, name: found.name.clone(), vendor: found.vendor, state: String::new(), uid };
+    let hosted = Hosted {
+        format: found.format,
+        path: settle_path(None, &found.path),
+        id: found.id,
+        name: found.name.clone(),
+        vendor: found.vendor,
+        state: String::new(),
+        uid,
+    };
     let plugin = Plugin::of_hosted(hosted, found.instrument);
     if found.instrument {
         let name = found.name.chars().take(64).collect();
@@ -268,7 +292,6 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
 pub(crate) fn copied(s: &Session, plugin: &mut Plugin, kept: &str) -> Option<String> {
     let hosted = plugin.hosted.as_mut()?;
     let mut loaded = hosted.clone();
-    s.resolve_hosted(&mut loaded);
     let unkept = s.with_renderer(|r| r.hosts()).keep(&mut loaded).err();
     hosted.state = loaded.state;
     hosted.uid = 0;
@@ -291,14 +314,13 @@ pub(crate) fn store_states(s: &mut Session) -> Vec<(u64, Unkept)> {
 }
 
 /// Writes the state each loaded copy has into `project`, a copy of the open project: a copy is matched with the entry
-/// it was loaded for, by the file the grants resolve (see `Session::resolve_hosted`), and the entry keeps its stored
-/// path. Answers how many entries changed, and the copies whose state was not kept.
+/// it was loaded for (the settled path it stores, see [`settle_path`]). Answers how many entries changed, and the
+/// copies whose state was not kept.
 pub(crate) fn store_heard(s: &Session, project: &mut Project) -> (usize, Vec<(u64, Unkept)>) {
     let hosts = s.with_renderer(|r| r.hosts());
     let (mut changed, mut too_large) = (0, Vec::new());
     for entry in project.hosted_mut() {
         let mut loaded = entry.clone();
-        s.resolve_hosted(&mut loaded);
         match hosts.keep(&mut loaded) {
             Ok(kept) => {
                 changed += usize::from(kept);
@@ -342,7 +364,6 @@ pub(crate) fn let_go(s: &mut Session, left: &Project, step: Option<&mut Arc<Proj
     let kept = if step.is_some() { "undo step" } else { "script's start" };
     for hosted in &mut gone {
         let mut loaded = hosted.clone();
-        s.resolve_hosted(&mut loaded);
         match hosts.keep(&mut loaded) {
             Ok(_) => hosted.state = loaded.state,
             Err(why) => s.unkept.push(unkept_warning(&hosted.name, why, kept)),
