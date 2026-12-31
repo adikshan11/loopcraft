@@ -21,7 +21,7 @@ pub const COMMANDS: &[Command] = &[
         let project = path.as_deref().and_then(read).ok_or_else(|| Error::NotFound("nothing to recover".into()))?;
         // The copy being recovered stays on disk, even when this session wrote it.
         (s.autosaved, s.copy) = (None, None);
-        let warnings = s.replace_project(project, None);
+        let warnings = s.replace_project(project, None)?;
         // Recovered work has never been saved anywhere the user chose, and its copy is still on disk.
         s.dirty = true;
         (s.autosaved, s.copy) = (Some(s.revision), path);

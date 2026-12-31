@@ -854,7 +854,7 @@ fn restore(s: &mut Session, p: &Value) -> Result<Value> {
     let path = backup_folder().map(|dir| dir.join(name)).filter(|path| path.is_file()).ok_or_else(|| Error::NotFound(format!("backup '{name}'")))?;
     let bytes = crate::read_file(&path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
     let project = Project::from_json(&bytes).map_err(|e| Error::Io(format!("{name} is not a LoopCraft project: {e}")))?;
-    let warnings = s.replace_project(project, None);
+    let warnings = s.replace_project(project, None)?;
     // Untitled and unsaved: saving asks where to, so it cannot silently replace the file it is a copy of.
     s.dirty = true;
     Ok(json!({"warnings": warnings}))

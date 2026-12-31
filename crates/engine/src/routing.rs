@@ -1323,7 +1323,7 @@ mod tests {
         // And a project opened with such a response in the bank says so too.
         let mut opened = Session::default();
         opened.add_sample("silent.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.0; 10]] });
-        let warnings = opened.replace_project((*cached.project).clone(), None);
+        let warnings = opened.replace_project((*cached.project).clone(), None).unwrap();
         assert!(warnings.iter().filter(|w| w.starts_with("silent.wav: ") && w.contains("silence")).count() == 1, "{warnings:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }

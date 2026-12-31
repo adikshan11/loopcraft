@@ -532,7 +532,7 @@ pub(crate) fn insert_mut<'a>(s: &'a mut Session, p: &Value) -> Result<&'a mut In
 // ---- file ----
 
 fn file_new(s: &mut Session, _: &Value) -> Result<Value> {
-    s.replace_project(prefs::new_project(), None);
+    s.replace_project(prefs::new_project(), None)?;
     Ok(Value::Null)
 }
 
@@ -556,7 +556,7 @@ fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
     // Saving over a newer file would lose what this version left out of it: it opens untitled, so
     // a save asks where to.
     let newer = project.version > loopcraft_project::VERSION || project.read_in_part.is_some();
-    let mut warnings = s.replace_project(project, (!newer).then(|| path.to_string()));
+    let mut warnings = s.replace_project(project, (!newer).then(|| path.to_string()))?;
     if newer {
         warnings.push("it opens untitled, so that saving does not replace the newer file".into());
     }
@@ -1473,7 +1473,7 @@ fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
         let project = crate::bounce::own_template(name).ok_or_else(|| {
             Error::NotFound(format!("template of yours '{name}' (yours are: {})", if yours.is_empty() { "none".into() } else { yours.join(", ") }))
         })?;
-        return Ok(said(s.replace_project(project, None)));
+        return Ok(said(s.replace_project(project, None)?));
     }
     let project = match name {
         "basic" => prefs::new_project(),
@@ -1482,13 +1482,13 @@ fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
         other => match (if confined { None } else { crate::bounce::template(other) }, templates::find(other)) {
             (Some(own), _) => own,
             (None, Some(starter)) => {
-                templates::start(s, starter);
+                templates::start(s, starter)?;
                 return Ok(Value::Null);
             }
             (None, None) => return Err(Error::NotFound(format!("template '{other}' (there are: {})", templates::names().join(", ")))),
         },
     };
-    Ok(said(s.replace_project(project, None)))
+    Ok(said(s.replace_project(project, None)?))
 }
 
 /// `song.loopproj` → `song_2.loopproj` → `song_3.loopproj`.

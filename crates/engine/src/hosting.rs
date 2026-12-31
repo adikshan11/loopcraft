@@ -515,7 +515,7 @@ mod tests {
         let mut project = (*s.project).clone();
         let hosted = Hosted { path: "plugins/synth.clap".into(), id: "synth".into(), name: "SYNTH".into(), uid: 12, ..Hosted::default() };
         project.channels[0].plugin = Plugin::of_hosted(hosted, true);
-        s.replace_project(project, Some("sessions/song.loopproj".into()));
+        s.replace_project(project, Some("sessions/song.loopproj".into())).unwrap();
         let kept = s.project.hosted().next().map(|h| std::path::PathBuf::from(&h.path));
         assert_eq!(kept, Some(expected), "the project keeps the settled file, not `sessions/plugins/synth.clap`");
     }

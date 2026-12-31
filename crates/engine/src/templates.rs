@@ -65,9 +65,10 @@ pub fn names() -> Vec<String> {
 }
 
 /// Starts a project from a built-in template.
-pub(crate) fn start(s: &mut Session, template: &Template) {
-    s.replace_project((template.build)(), None);
+pub(crate) fn start(s: &mut Session, template: &Template) -> crate::Result<()> {
+    s.replace_project((template.build)(), None)?;
     s.record_audio |= template.record_audio;
+    Ok(())
 }
 
 /// Whether a confined session may start the built-in starter `name`: one that needs no folder of the

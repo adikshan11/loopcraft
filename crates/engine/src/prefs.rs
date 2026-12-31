@@ -1742,6 +1742,34 @@ pub(crate) mod tests {
         assert_eq!(s.execute("options.set", &json!({"hidden_toolbars": ["nope", "seek"]})).unwrap()["hidden_toolbars"], json!(["seek"]));
     }
 
+    /// A refused open (a take is open) leaves the recent list as it was: the open never reaches the list, and `file.recent`
+    /// opens of an entry are refused the same way.
+    #[test]
+    fn a_refused_open_or_recent_during_a_take_leaves_the_recent_list_unchanged() {
+        crate::scope::isolate();
+        let mut s = Session { keep_recent: true, ..Session::default() };
+        s.execute("options.reset", &json!({})).unwrap();
+        let dir = std::env::temp_dir().join(format!("loopcraft-recent-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.loopproj"), dir.join("b.loopproj"));
+        for project in [&a, &b] {
+            std::fs::write(project, serde_json::to_vec(&new_project()).unwrap()).unwrap();
+        }
+        s.execute("file.open", &json!({"path": a.to_str().unwrap()})).unwrap();
+        s.execute("file.open", &json!({"path": b.to_str().unwrap()})).unwrap();
+        let before = recent_projects();
+        assert_eq!(before.len(), 2, "both projects are recent: {before:?}");
+        let roots = || Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+        s.read_roots = roots();
+        s.write_roots = roots();
+        s.set_take_open(true);
+        assert!(s.execute("file.open", &json!({"path": a.to_str().unwrap()})).is_err(), "the open is refused");
+        assert_eq!(recent_projects(), before, "a refused open leaves the recent list unchanged");
+        assert!(s.execute("file.recent", &json!({"index": 1})).is_err(), "a recent entry is refused too");
+        assert_eq!(recent_projects(), before, "a refused recent open leaves the recent list unchanged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Part of the one test below.
     fn recents(s: &mut Session) {
         s.execute("options.reset", &json!({})).unwrap();

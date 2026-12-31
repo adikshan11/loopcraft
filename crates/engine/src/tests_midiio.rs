@@ -2746,3 +2746,39 @@ fn an_as_heard_layered_arpeggio_that_plays_off_the_keyboard_stays_silent_through
     assert_eq!(keys(&mut s), whole, "the cut starts nothing the unsliced chord does not play");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A confined import into a new project is refused while a take is open, through the view's choose-and-import and the file
+/// command, and leaves the project as it was. The file holds one part, so both reach the replacement.
+#[test]
+fn a_confined_midi_import_as_a_new_project_is_refused_while_a_take_is_open() {
+    let dir = folder("midi-new-project-refused");
+    let path = dir.join("one.mid");
+    std::fs::write(&path, raw_midi(96, &[vec![(0, &[0x90, 60, 100][..]), (96, &[0x80, 60, 0][..])]])).unwrap();
+    let roots = || Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+    let mut s =
+        Session { path: Some(dir.join("song.loopproj").to_str().unwrap().to_string()), read_roots: roots(), write_roots: roots(), ..Session::default() };
+    s.set_take_open(true);
+    let before = s.project.clone();
+    let chosen = s.execute("view.midiImport", &json!({"path": path.to_str().unwrap(), "mode": "newProject", "choose": true}));
+    assert!(chosen.is_err(), "the view's choose-and-import is refused: {chosen:?}");
+    assert!(std::sync::Arc::ptr_eq(&s.project, &before), "the view's import leaves the project it had");
+    let imported = s.execute("file.importMidi", &json!({"path": path.to_str().unwrap(), "mode": "newProject"}));
+    assert!(imported.is_err(), "the file command is refused: {imported:?}");
+    assert!(std::sync::Arc::ptr_eq(&s.project, &before), "the file command leaves the project it had");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An import into a pattern is not a project replacement: it is allowed while a take is open.
+#[test]
+fn a_confined_midi_import_into_a_pattern_is_allowed_while_a_take_is_open() {
+    let dir = folder("midi-into-pattern-armed");
+    let path = dir.join("one.mid");
+    std::fs::write(&path, raw_midi(96, &[vec![(0, &[0x90, 60, 100][..]), (96, &[0x80, 60, 0][..])]])).unwrap();
+    let roots = || Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+    let mut s =
+        Session { path: Some(dir.join("song.loopproj").to_str().unwrap().to_string()), read_roots: roots(), write_roots: roots(), ..Session::default() };
+    s.set_take_open(true);
+    let imported = s.execute("file.importMidi", &json!({"path": path.to_str().unwrap(), "mode": "intoPattern"}));
+    assert!(imported.is_ok(), "an import into a pattern is not refused while a take is open: {imported:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1153,18 +1153,24 @@ impl Session {
         true
     }
 
-    /// Replaces the project (new, open): clears history and stops playback. Returns what had to be
-    /// repaired in it and which of its samples did not load.
-    pub(crate) fn replace_project(&mut self, mut project: Project, path: Option<String>) -> Vec<String> {
-        self.project_replaced = true;
-        // The one guard for every way a project is replaced (a command, a template, a demo, a recent file, a bounced
-        // request): a confined replacement while a take is open or armed is refused here, before anything below stops
-        // playback, cancels placing jobs or clears the recovery copy. The take would be committed into the project that
-        // replaces it. `run` fails the command that asked.
+    /// Refuses a confined replacement while a take is open or armed. The refusal is kept for `run`, which undoes the
+    /// preferences the command saved. Every caller returns the error at once (`?`), so nothing after it runs.
+    pub(crate) fn check_replacement(&mut self) -> Result<()> {
         if (self.read_roots.is_some() || self.write_roots.is_some()) && (self.take_open || self.live.armed) {
             self.replacement_refused = true;
-            return Vec::new();
+            return Err(Error::Io(TAKE_PENDING_MESSAGE.into()));
         }
+        Ok(())
+    }
+
+    /// Replaces the project (new, open): clears history and stops playback. Returns what had to be
+    /// repaired in it and which of its samples did not load. Refused with an error while a take is open or armed (see
+    /// `check_replacement`), before anything changes.
+    pub(crate) fn replace_project(&mut self, mut project: Project, path: Option<String>) -> Result<Vec<String>> {
+        self.project_replaced = true;
+        // The one guard for every way a project is replaced (a command, a template, a demo, a recent file, a bounced
+        // request), before anything below stops playback, cancels placing jobs or clears the recovery copy.
+        self.check_replacement()?;
         // The plugin files are settled once, where the project comes in: a relative one is taken from the folder the
         // project came from. Denials belong to the project they were made in, so a new project starts without any.
         let base = hosting::base_of(path.as_deref());
@@ -1217,7 +1223,7 @@ impl Session {
         // Its reverbs' impulse responses are checked whether they are read now or were in the bank.
         let reverbs: Vec<Plugin> = self.project.plugins().filter(|p| p.kind == PluginKind::Convolution).cloned().collect();
         warnings.extend(self.load_impulses(&reverbs));
-        warnings
+        Ok(warnings)
     }
 
     /// Apply the host's command policy, including to nested commands in scripts. The guard answers the parameters
@@ -1353,12 +1359,13 @@ impl Session {
         let replaced = std::mem::take(&mut self.project_replaced);
         record_replacer(id, replaced);
         // `replace_project` refused the replacement before it changed anything (see there); the command that asked fails.
-        let ran = if std::mem::take(&mut self.replacement_refused) { Err(Error::Io(TAKE_PENDING_MESSAGE.into())) } else { ran };
+        let refused = std::mem::take(&mut self.replacement_refused);
+        let ran = if refused { Err(Error::Io(TAKE_PENDING_MESSAGE.into())) } else { ran };
         // Taken before the take check: a refused take puts the song mode back, so the mode the command left is read here.
         let mode_moved = self.song_mode != recording_before.3;
         // Only a take the grants refuse after the command ran undoes the preferences it saved: a command
         // that failed by itself keeps what it stored (`file.recent` removes a missing project and says so).
-        let undo_prefs = ran.is_ok();
+        let undo_prefs = ran.is_ok() || refused;
         let result = ran.and_then(|value| self.confine_started_recording(recording_before).map(|()| value));
         if result.is_ok() {
             self.remember_playback_grants(&reach_before);
@@ -1592,7 +1599,9 @@ impl Session {
             return;
         }
         let granted = self.write_roots.as_ref().map(|roots| roots.write().to_vec()).unwrap_or_default();
-        self.playback_grants = Some(match self.playback_grants.take() {
+        // A command that starts playback begins a new one: its folders are taken fresh, not narrowed by an earlier playback.
+        let held = if reach_before.playing { self.playback_grants.take() } else { None };
+        self.playback_grants = Some(match held {
             Some(held) => granted.into_iter().filter(|folder| held.contains(folder)).collect(),
             None => granted,
         });
@@ -1749,7 +1758,7 @@ mod heard_plugin_tests {
             let mut project = (*s.project).clone();
             let hosted = Hosted { path: "Cargo.toml".into(), id: "synth".into(), name: "SYNTH".into(), uid: 3, ..Hosted::default() };
             project.channels[0].plugin = loopcraft_project::Plugin::of_hosted(hosted, true);
-            s.replace_project(project, Some(cwd.join("song.loopproj").to_string_lossy().into_owned()));
+            s.replace_project(project, Some(cwd.join("song.loopproj").to_string_lossy().into_owned())).unwrap();
             assert_eq!(s.project.hosted().next().map(|h| h.path.clone()), Some(settled.clone()), "the project keeps the settled file");
             assert_eq!(s.heard_project().hosted().next().map(|h| h.path.clone()), Some(settled.clone()), "a renderer hears that file");
         }
@@ -1785,7 +1794,7 @@ mod heard_plugin_tests {
         let mut project = (*s.project).clone();
         let hosted = Hosted { path: "Cargo.toml".into(), id: "synth".into(), name: "SYNTH".into(), uid: 4, ..Hosted::default() };
         project.channels[0].plugin = loopcraft_project::Plugin::of_hosted(hosted, true);
-        s.replace_project(project, Some(cwd.join("song.loopproj").to_string_lossy().into_owned()));
+        s.replace_project(project, Some(cwd.join("song.loopproj").to_string_lossy().into_owned())).unwrap();
         let heard = s.hearable(&s.project);
         assert_eq!(heard.hosted().next().map(|h| h.path.clone()), Some(cwd.join("Cargo.toml").to_string_lossy().into_owned()));
     }
@@ -1799,7 +1808,7 @@ mod heard_plugin_tests {
         let mut project = (*s.project).clone();
         let hosted = Hosted { path: "Cargo.toml".into(), id: "synth".into(), name: "SYNTH".into(), uid: 5, ..Hosted::default() };
         project.channels[0].plugin = loopcraft_project::Plugin::of_hosted(hosted, true);
-        s.replace_project(project, Some("song.loopproj".into()));
+        s.replace_project(project, Some("song.loopproj".into())).unwrap();
         let expected = cwd.join("Cargo.toml").to_string_lossy().into_owned();
         assert_eq!(s.project.hosted().next().map(|h| h.path.clone()), Some(expected), "settled onto the working folder");
     }
@@ -1823,7 +1832,7 @@ mod heard_plugin_tests {
         assert_eq!(s.heard_project().hosted().count(), 0, "denied under the grants");
         s.read_roots = None;
         let project = (*s.project).clone();
-        s.replace_project(project, None);
+        s.replace_project(project, None).unwrap();
         assert_eq!(s.heard_project().hosted().count(), 1, "the denial ended with the project it was made in");
         let _ = std::fs::remove_dir_all(&dir);
     }

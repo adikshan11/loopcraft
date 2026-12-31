@@ -1838,11 +1838,14 @@ mod tests {
         s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&inside), std::slice::from_ref(&inside)).unwrap());
         s.set_take_open(true);
         let before = s.project.clone();
+        // A real one-note file: the import reaches the replacement, which is what is refused.
+        let one_note = inside.join("one-note.mid");
+        std::fs::write(&one_note, one_note_midi()).unwrap();
         let entries = [
             ("file.openDemo.afterHours", json!({})),
             ("file.newFromTemplate", json!({"template": "basic"})),
             ("file.new", json!({})),
-            ("file.importMidi", json!({"path": inside.join("missing.mid").to_str().unwrap(), "mode": "newProject"})),
+            ("file.importMidi", json!({"path": one_note.to_str().unwrap(), "mode": "newProject"})),
         ];
         for (id, params) in entries {
             let result = s.execute(id, &params);
@@ -1850,6 +1853,40 @@ mod tests {
             assert!(std::sync::Arc::ptr_eq(&s.project, &before), "{id} leaves the project it had");
         }
         assert!(s.take_open, "the refusals leave the take open");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A format 0 MIDI file of one channel with one note, a quarter note long.
+    fn one_note_midi() -> Vec<u8> {
+        // Note on at 0, note off after 96 ticks, end of track.
+        let track: [u8; 12] = [0x00, 0x90, 0x3C, 0x64, 0x60, 0x80, 0x3C, 0x00, 0x00, 0xFF, 0x2F, 0x00];
+        let mut out = b"MThd".to_vec();
+        out.extend([0, 0, 0, 6, 0, 0, 0, 1, 0, 96]);
+        out.extend(b"MTrk");
+        out.extend([0, 0, 0, 12]);
+        out.extend(track);
+        out
+    }
+
+    /// A take starts a new playback from where the song was: a command that starts playback takes its folders fresh, so
+    /// the narrow folders of an earlier playback do not narrow the new one.
+    #[test]
+    fn a_command_that_starts_playback_takes_its_folders_fresh_not_from_an_earlier_playback() {
+        let (mut s, dir, inside, outside) = marker_song("grants-fresh-start");
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        s.execute("transport.seek", &json!({"tick": 200})).unwrap();
+        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the earlier playback grants the narrow folder");
+        // A confined stop ends that playback: its folders stay what they were, narrowed by nothing new.
+        s.execute("transport.stop", &json!({})).unwrap();
+        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the stop keeps the folders it was given");
+        // A new playback under wider folders takes both: the earlier narrow set does not narrow it.
+        s.write_roots = Some(Roots::new(&[], &[inside.clone(), outside.clone()]).unwrap());
+        s.execute("transport.play", &json!({})).unwrap();
+        let mut granted = s.playback_grants.clone().unwrap_or_default();
+        granted.sort();
+        let mut both = vec![inside.canonicalize().unwrap(), outside.canonicalize().unwrap()];
+        both.sort();
+        assert_eq!(granted, both, "a command that starts playback takes its own folders");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1795,7 +1795,7 @@ fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
     let made = if o.mode == Mode::NewProject {
         let mut project = Project { channels: Vec::new(), patterns: Vec::new(), title: name.clone(), ..prefs::new_project() };
         let made = place(&mut project, (parts, &feeds), &file, o, true, &mut r);
-        r.warnings.extend(s.replace_project(project, None));
+        r.warnings.extend(s.replace_project(project, None)?);
         // The file is a song: it plays as one.
         s.song_mode = true;
         made
