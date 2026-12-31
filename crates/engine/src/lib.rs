@@ -1831,6 +1831,33 @@ mod heard_plugin_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A denial recorded while the renderer still plays the instance outlives the play: a copy it plays stays, and once it
+    /// stops, an unconfined hearing does not load the file the confined session refused.
+    #[test]
+    fn a_denial_recorded_while_a_plugin_plays_outlives_the_play() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-denial-plays-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let grant = dir.join("grant");
+        std::fs::create_dir_all(&grant).unwrap();
+        let roots = craft_mcp::roots::Roots::required(std::slice::from_ref(&grant), std::slice::from_ref(&grant)).unwrap();
+        let mut s = Session::default().with_read_roots(roots);
+        let outside = dir.join("elsewhere.clap");
+        std::fs::write(&outside, b"plugin").unwrap();
+        let hosted = Hosted { path: outside.to_string_lossy().into(), id: "synth".into(), name: "SYNTH".into(), uid: 6, ..Hosted::default() };
+        s.edit().channels[0].plugin = loopcraft_project::Plugin::of_hosted(hosted, true);
+        s.remember_denied_hosts();
+        assert!(s.denied_hosts.contains(&6), "the confined session records the denial while the instance is in the project");
+        let installed = s.project.channels[0].plugin.clone();
+        s.read_roots = None;
+        let mut playing = installed.clone();
+        s.heard_plugin(&mut playing, &|_: &loopcraft_project::Plugin| true);
+        assert!(playing.hosted.is_some(), "a copy the renderer still plays is not taken out");
+        let mut stopped = installed;
+        s.heard_plugin(&mut stopped, &|_: &loopcraft_project::Plugin| false);
+        assert!(stopped.hosted.is_none(), "once it stops, an unconfined hearing does not load the refused file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// An offline render hears a plugin by the same settled file the renderers load.
     #[test]
     fn an_offline_render_hears_a_plugin_by_its_settled_path() {

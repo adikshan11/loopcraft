@@ -1088,3 +1088,22 @@ fn an_edit_moves_the_revision_of_the_panels_that_show_it_and_no_other() {
     run(&mut s, "channel.set", json!({"channel": 0, "name": "Boom"}));
     assert_eq!(panels(&s), (s.revision, s.revision), "a channel shows in both");
 }
+
+/// A refused overwrite says what to change: a backup folder inside the read folders, or a new file name.
+#[test]
+fn a_refused_overwrite_names_the_remedy() {
+    let dir = std::env::temp_dir().join(format!("loopcraft-overwrite-remedy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let grant = dir.join("grant");
+    let elsewhere = dir.join("elsewhere");
+    std::fs::create_dir_all(&grant).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let existing = elsewhere.join("song.loopproj");
+    std::fs::write(&existing, b"{}").unwrap();
+    let roots = craft_mcp::roots::Roots::required(std::slice::from_ref(&grant), std::slice::from_ref(&grant)).unwrap();
+    let mut s = Session::default().with_read_roots(roots);
+    let refused = s.execute("file.save", &json!({"path": existing.to_str().unwrap()})).unwrap_err();
+    let text = format!("{refused:?}");
+    assert!(text.contains("save under a new name"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
