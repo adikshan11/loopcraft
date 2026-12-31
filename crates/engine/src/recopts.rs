@@ -783,7 +783,9 @@ fn cancel(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// Arms the audio input and Record and plays, in song mode: audio is recorded into the playlist.
 fn one_click(s: &mut Session, p: &Value) -> Result<Value> {
-    if s.write_roots.is_none() && !s.with_renderer(|r| r.playing) {
+    // Only an unconfined session drops the folders earlier confined takes pinned: a confined request
+    // never clears another's grants.
+    if s.read_roots.is_none() && s.write_roots.is_none() && !s.with_renderer(|r| r.playing) {
         s.record_roots.clear();
     }
     (s.record_audio, s.live.armed) = (true, true);

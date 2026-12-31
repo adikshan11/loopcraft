@@ -83,6 +83,33 @@ fn check_write_with_ext(roots: &Roots, raw: &str, added_ext: Option<&str>) -> Re
     Ok(resolved)
 }
 
+/// Whether the command's `path` is a folder it writes into: stems, data, or a split export (the
+/// engine splits by `split`, anything but `single`). Such a path is checked as a folder, the write
+/// root itself included; a file path is checked as a file.
+fn writes_into_folder(id: &str, params: &Value) -> bool {
+    match id {
+        "file.exportStems" | "file.exportData" => true,
+        "file.export" => params.get("split").and_then(Value::as_str).is_some_and(|split| !split.is_empty() && split != "single"),
+        _ => false,
+    }
+}
+
+/// Checks the destination of an export. The export replaces a link it is named and keeps the file the
+/// link points at, so the destination is the link's own name in its checked folder: forwarding the
+/// file behind it would overwrite that file, and its extension would choose the format. Any other
+/// path is checked as [`check_write_with_ext`] checks it.
+fn check_export_path(roots: &Roots, raw: &str, added_ext: Option<&str>) -> Result<String, String> {
+    let link = std::fs::symlink_metadata(raw).is_ok_and(|meta| meta.file_type().is_symlink());
+    match (link, Path::new(raw).parent(), Path::new(raw).file_name()) {
+        (true, Some(folder), Some(name)) => {
+            let folder = check_path_str(roots, &folder.to_string_lossy(), Access::Write)?;
+            let path = Path::new(&folder).join(name);
+            path.to_str().map(str::to_string).ok_or_else(|| format!("{} is not valid Unicode", path.display()))
+        }
+        _ => check_write_with_ext(roots, raw, added_ext),
+    }
+}
+
 /// Returns the extension an engine command appends when a write path omits one.
 fn added_extension(id: &str) -> Option<&'static str> {
     match id {
@@ -150,15 +177,22 @@ pub(crate) fn check_and_normalize(roots: &Roots, id: &str, params: &Value) -> Re
         return Err(format!("{id} uses implicit paths outside the agent's file grants"));
     }
 
-    // These list folders that no grant covers: the user's templates and presets, by name.
-    if matches!(id, "file.templates" | "preset.list") {
+    // This lists the user's template folder, which no grant covers. `preset.list` is not refused here:
+    // the engine lists the user's presets only when the read roots include their folder.
+    if id == "file.templates" {
         return Err(format!("{id} lists folders outside the agent's file grants"));
     }
     // A template by name is read from the user's folder first, where a starter of the same name is
     // shadowed by it: an agent gets only the two built-in templates, which no folder can replace.
     if id == "file.newFromTemplate" {
-        let own = params.get("own").and_then(Value::as_bool).unwrap_or(false);
-        let name = params.get("template").and_then(Value::as_str).unwrap_or("empty");
+        // The engine reads `own` in more forms than a JSON boolean (1, "true"): any value but an absent,
+        // null or false one is refused here, so no spelling reaches the user's template folder.
+        let own = !matches!(params.get("own"), None | Some(Value::Null) | Some(Value::Bool(false)));
+        let name = match params.get("template") {
+            None => "empty",
+            Some(Value::String(name)) => name.as_str(),
+            Some(_) => "",
+        };
         if own || !matches!(name, "basic" | "empty") {
             return Err("An agent can start only the built-in 'basic' or 'empty' project; the user's and starter templates are outside its grants.".into());
         }
@@ -283,6 +317,8 @@ pub(crate) fn check_and_normalize(roots: &Roots, id: &str, params: &Value) -> Re
                 if let Some(val) = params.get(key).filter(|v| !v.is_null()) {
                     let raw = val.as_str().ok_or_else(|| format!("'{key}' must be a string"))?;
                     let checked = match access {
+                        Access::Write if writes_into_folder(id, params) => check_path_str(roots, raw, Access::Write)?,
+                        Access::Write if id.starts_with("file.export") => check_export_path(roots, raw, added_extension(id))?,
                         Access::Write => check_write_with_ext(roots, raw, added_extension(id))?,
                         Access::Read => {
                             let resolved = check_path_str(roots, raw, Access::Read)?;
@@ -637,18 +673,53 @@ mod tests {
     }
 
     /// Verifies headless confinement closes `file.recent`, `file.open` on `.zip`, `file.exportZip`,
-    /// Listing and by-name template and preset reads that reach the user's own folders are refused
-    /// for an agent: those folders are not inside any grant.
+    /// Listing the user's templates and by-name template reads that reach the user's own folders are
+    /// refused for an agent: those folders are not inside any grant. `preset.list` passes here; the
+    /// engine lists the user's presets only when the read roots include their folder.
     #[test]
     fn user_template_and_preset_folders_are_not_listed_or_read_by_an_agent() {
         let (dir, _read, write, _other, roots) = temp_roots("user-folders");
         assert!(check(&roots, "file.save", &json!({"path": write.to_string_lossy()})).is_err(), "a write folder is not a file to write");
         assert!(check(&roots, "file.templates", &json!({})).is_err());
-        assert!(check(&roots, "preset.list", &json!({"kind": "fm"})).is_err());
+        assert!(check(&roots, "preset.list", &json!({"kind": "fm"})).is_ok());
         assert!(check(&roots, "file.newFromTemplate", &json!({"template": "recording-session"})).is_err());
         assert!(check(&roots, "file.newFromTemplate", &json!({"template": "basic"})).is_ok());
         assert!(check(&roots, "file.newFromTemplate", &json!({"template": "empty"})).is_ok());
         assert!(check(&roots, "file.newFromTemplate", &json!({"own": true, "template": "basic"})).is_err());
+        // The same choice spelled as the engine reads it (1, "true"), and a template that is not a name.
+        assert!(check(&roots, "file.newFromTemplate", &json!({"own": 1, "template": "basic"})).is_err());
+        assert!(check(&roots, "file.newFromTemplate", &json!({"own": "true", "template": "basic"})).is_err());
+        assert!(check(&roots, "file.newFromTemplate", &json!({"template": ["basic"]})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An export to a link names the link in its folder, not the file behind it: the engine replaces the
+    /// link and keeps the file, so the file behind must not be what is checked and forwarded.
+    #[cfg(unix)]
+    #[test]
+    fn an_export_to_a_link_names_the_link_not_its_target() {
+        let (dir, _read, write, _other, roots) = temp_roots("export-link");
+        let target = write.join("kept.wav");
+        std::fs::write(&target, b"kept").unwrap();
+        let link = write.join("out.mp3");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let checked = check_and_normalize(&roots, "file.export", &json!({"path": link.to_string_lossy()})).unwrap();
+        let path = checked["path"].as_str().unwrap();
+        assert!(path.ends_with("/out.mp3") && !path.contains("kept.wav"), "{path}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder export may name the write root itself: stems, data and split exports write into that
+    /// folder. A file export to the same path is still refused, as a write folder is not a file.
+    #[test]
+    fn a_folder_export_may_name_the_write_root_itself() {
+        let (dir, _read, write, _other, roots) = temp_roots("folder-exports");
+        let folder = write.to_string_lossy().to_string();
+        assert!(check(&roots, "file.exportStems", &json!({"path": folder})).is_ok());
+        assert!(check(&roots, "file.exportData", &json!({"path": folder})).is_ok());
+        assert!(check(&roots, "file.export", &json!({"path": folder, "split": "tracks"})).is_ok());
+        assert!(check(&roots, "file.export", &json!({"path": folder})).is_err(), "a single file is not the folder");
+        assert!(check(&roots, "file.export", &json!({"path": folder, "split": "single"})).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

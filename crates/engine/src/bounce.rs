@@ -136,7 +136,7 @@ fn renders_dir(s: &Session) -> Result<PathBuf> {
         None => autosave::data_dir(),
     };
     let dir = base.map(|dir| dir.join("recordings")).ok_or_else(|| Error::Io("no folder to keep rendered audio in: save the project first".into()))?;
-    s.check_write(&dir).map_err(|e| Error::BadParam(format!("cannot write to {}: {e}; use file.saveAs inside a write root first", dir.display())))?;
+    s.check_write_dir(&dir).map_err(|e| Error::BadParam(format!("cannot write to {}: {e}; use file.saveAs inside a write root first", dir.display())))?;
     Ok(dir)
 }
 
@@ -555,7 +555,7 @@ fn render_tracks(s: &mut Session, p: &Value) -> Result<Value> {
 /// and never writes through symlinks.
 fn export_data(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = PathBuf::from(crate::commands::path_of(p)?);
-    s.check_write(&dir)?;
+    s.check_write_dir(&dir)?;
     std::fs::create_dir_all(&dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
     let (mut copied, mut missing_files) = (Vec::new(), Vec::new());
     let mut sources: Vec<&str> = s.project.plugins().flat_map(|plugin| plugin.files()).map(String::as_str).collect();

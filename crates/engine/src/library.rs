@@ -243,9 +243,13 @@ pub fn kind_of(path: &Path) -> &'static str {
 
 /// One entry of a folder: whether it is a folder itself, its name, full path and kind. Hidden
 /// entries and files LoopCraft can do nothing with stay out of the way.
-fn usable(entry: &std::fs::DirEntry) -> Option<(bool, String, String, &'static str)> {
+fn usable(entry: &std::fs::DirEntry, read_roots: Option<&craft_mcp::roots::Roots>) -> Option<(bool, String, String, &'static str)> {
     let name = entry.file_name().to_string_lossy().into_owned();
     let full = entry.path();
+    // An entry outside the read grants is skipped before it is probed: a link out of them is not followed.
+    if read_roots.is_some_and(|roots| roots.check(&full, craft_mcp::roots::Access::Read).is_err()) {
+        return None;
+    }
     let dir = full.is_dir();
     let kind = if dir { "folder" } else { kind_of(&full) };
     (!name.starts_with('.') && kind != "other").then(|| (dir, name, full.to_string_lossy().into_owned(), kind))
@@ -255,9 +259,13 @@ fn describe((_, name, path, kind): (bool, String, String, &'static str)) -> Valu
     json!({"name": name, "path": path, "kind": kind})
 }
 
-fn list(_: &mut Session, p: &Value) -> Result<Value> {
+/// Lists the entries of a folder that LoopCraft can use, folders first. A confined session lists only the
+/// entries its read roots allow, and probes none outside them.
+fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
-    let mut entries: Vec<_> = std::fs::read_dir(path).map_err(|e| Error::Io(format!("{path}: {e}")))?.flatten().filter_map(|e| usable(&e)).collect();
+    let read_roots = s.read_roots.clone();
+    let mut entries: Vec<_> =
+        std::fs::read_dir(path).map_err(|e| Error::Io(format!("{path}: {e}")))?.flatten().filter_map(|e| usable(&e, read_roots.as_ref())).collect();
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
     let truncated = entries.len() > MAX_ENTRIES;
     entries.truncate(MAX_ENTRIES);
@@ -281,9 +289,11 @@ fn find_files(query: &str, limit: usize, read_roots: Option<&craft_mcp::roots::R
         if allowed(&dir) {
             push(&mut queue, 0, dir);
         } else if let Some(roots) = read_roots
-            // Only a folder that holds a read root is looked at on disk: an unrelated folder the grants refuse is not touched.
-            && roots.read().iter().any(|root| root.starts_with(&dir))
+            // Compared in canonical form on both sides: the roots are canonical, and a folder given relative,
+            // or with another spelling of its path (a Windows extended-length prefix), still holds them.
+            // Nothing is listed here, only the folder's own path is resolved.
             && let Ok(canon_dir) = std::fs::canonicalize(&dir)
+            && roots.read().iter().any(|root| root.starts_with(&canon_dir))
         {
             // When a configured library folder contains a read root, start from that root so
             // permitted subfolders remain searchable without listing anything outside the roots.
@@ -317,7 +327,7 @@ fn find_files(query: &str, limit: usize, read_roots: Option<&craft_mcp::roots::R
             if !allowed(&entry_path) {
                 continue;
             }
-            match usable(&entry) {
+            match usable(&entry, read_roots) {
                 Some((true, ..)) if depth < MAX_DEPTH => push(&mut queue, depth + 1, entry_path),
                 Some(file) if !file.0 && file.1.to_lowercase().contains(query) => found.push(describe(file)),
                 _ => {}

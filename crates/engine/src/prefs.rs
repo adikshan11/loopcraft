@@ -951,11 +951,15 @@ fn recent(s: &mut Session, p: &Value) -> Result<Value> {
         let allowed = prefs.recent_projects.iter().filter(|path| s.check_read(std::path::Path::new(path)).is_ok());
         return Ok(json!({"recent": allowed.map(listed).collect::<Vec<_>>()}));
     }
+    // The index is into the list the listing shows: a confined session's allowed projects, in order. Its
+    // position in the stored list is kept for removal; an unconfined session's list is the stored one.
     let i = index(p, "index", 0)?;
-    let path = prefs.recent_projects.get(i).cloned().ok_or_else(|| missing("recent project", i))?;
+    let positions: Vec<usize> = (0..prefs.recent_projects.len()).filter(|at| s.check_read(std::path::Path::new(&prefs.recent_projects[*at])).is_ok()).collect();
+    let at = *positions.get(i).ok_or_else(|| missing("recent project", i))?;
+    let path = prefs.recent_projects[at].clone();
     s.check_read(std::path::Path::new(&path))?;
     if !std::path::Path::new(&path).is_file() {
-        prefs.recent_projects.remove(i);
+        prefs.recent_projects.remove(at);
         commit(s, prefs)?;
         return Err(Error::Io(format!("{path} is no longer there: it was taken off the list of recent projects")));
     }
@@ -986,6 +990,8 @@ fn commit(s: &mut Session, mut prefs: Prefs) -> Result<Value> {
     Ok(out)
 }
 
+/// Sets the given preferences, checked and brought into range. A confined session sets no script's shortcut
+/// and keeps the stored ones as they are.
 pub(crate) fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let mut merged = json!(s.prefs());
     let (Some(fields), Some(given)) = (merged.as_object_mut(), p.as_object()) else {
@@ -1000,8 +1006,18 @@ pub(crate) fn set(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(bits) = given.get("record_bits").filter(|bits| !RECORD_BITS.iter().any(|ok| bits.as_u64() == Some(u64::from(*ok)))) {
         return Err(Error::BadParam(format!("record_bits {bits} is not one of 16, 24 or 32 (float)")));
     }
+    // A confined session sets no script's shortcut, and keeps the stored ones as they are: pruning them
+    // looks in the scripts folder, which its grants do not cover.
+    let confined = s.read_roots.is_some();
+    if confined && given.contains_key("script_shortcuts") {
+        return Err(Error::BadParam("script shortcuts are outside the agent's file grants: bind a command instead".into()));
+    }
+    let stored_scripts = confined.then(|| s.prefs().script_shortcuts);
     fields.extend(given.clone());
     let mut prefs = serde_json::from_value::<Prefs>(merged).map_err(|e| Error::BadParam(e.to_string()))?.clamped();
+    if let Some(scripts) = stored_scripts {
+        prefs.script_shortcuts = scripts;
+    }
     if given.contains_key("monitor_track") {
         s.monitor_insert = s.choose_insert(prefs.monitor_track as i32);
         if let Some((saved, _)) = s.monitor_insert {
@@ -1050,6 +1066,11 @@ fn shortcut(s: &mut Session, p: &Value) -> Result<Value> {
     let (id, script) = match (text(p, "command"), text(p, "script")) {
         (Some(id), _) => (Some(id), None),
         (None, Some(name)) => {
+            // A confined session binds commands only: the scripts folder is outside its grants, and a
+            // name is answered differently whether a script of that name is in it.
+            if s.read_roots.is_some() {
+                return Err(Error::BadParam("a script's shortcut is outside the agent's file grants: bind a command instead".into()));
+            }
             let name = name.trim();
             // Looked up in the whole folder, as it spells its files: however many scripts there are.
             if !crate::scripts::all_names().is_some_and(|all| all.contains(name)) {
@@ -2083,5 +2104,32 @@ pub(crate) mod tests {
         assert_eq!(next.with_renderer(|r| r.click_sound), ClickSound::Wood);
         std::fs::remove_dir(&path).unwrap();
         store(None);
+    }
+    /// A confined `file.recent` index counts the projects its read roots allow, as the listing shows them:
+    /// index 0 is the first allowed one, even with a denied project before it, and a missing one is
+    /// removed from the stored list at its own place.
+    #[test]
+    fn a_confined_recent_index_counts_only_the_projects_it_may_read() {
+        crate::scope::isolate();
+        let dir = std::env::temp_dir().join(format!("loopcraft-recent-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (allowed, denied) = (dir.join("allowed"), dir.join("denied"));
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&denied).unwrap();
+        crate::autosave::set_data_dir(dir.join("data"));
+        let (gone, kept) = (allowed.join("gone.loopproj"), allowed.join("kept.loopproj"));
+        std::fs::write(&kept, b"{}").unwrap();
+        let (denied_path, gone_path, kept_path) = (denied.join("x.loopproj"), gone.clone(), kept.clone());
+        let listed = |p: &std::path::Path| p.to_string_lossy().to_string();
+        let mut setup = Session::default();
+        setup.execute("options.set", &json!({"recent_projects": [listed(&denied_path), listed(&gone_path), listed(&kept_path)]})).unwrap();
+
+        let roots = craft_mcp::roots::Roots::required(std::slice::from_ref(&allowed), std::slice::from_ref(&allowed)).unwrap();
+        let mut s = Session::default().with_read_roots(roots);
+        assert_eq!(s.execute("file.recent", &json!({})).unwrap()["recent"][0]["path"], json!(listed(&gone_path)), "the listing shows only what it may read");
+        assert!(s.execute("file.recent", &json!({"index": 0})).is_err(), "the first allowed project is the missing one");
+        let left = stored().recent_projects;
+        assert_eq!(left, vec![listed(&denied_path), listed(&kept_path)], "the missing project is removed at its own place, the denied one kept");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -641,6 +641,26 @@ impl Session {
         if self.song_mode { PlayMode::Song } else { PlayMode::Pattern(self.pattern) }
     }
 
+    /// The project as the renderer may load it. A confined session loads no plugin file its read grants
+    /// do not cover: a hosted plugin whose file is outside them is heard as not installed, so its file is
+    /// never opened (the project itself keeps it, as it was saved).
+    fn heard_project(&self) -> Arc<Project> {
+        let Some(roots) = &self.read_roots else { return self.project.clone() };
+        let outside = |plugin: &loopcraft_project::Plugin| {
+            plugin.hosted.as_ref().is_some_and(|hosted| !hosted.path.is_empty() && roots.check(std::path::Path::new(&hosted.path), Access::Read).is_err())
+        };
+        if !self.project.plugins().any(outside) {
+            return self.project.clone();
+        }
+        let mut heard = (*self.project).clone();
+        for plugin in heard.plugins_mut() {
+            if outside(&*plugin) {
+                plugin.hosted = None;
+            }
+        }
+        Arc::new(heard)
+    }
+
     /// Pushes the project, sample bank and play mode to the renderer: what the project needs is
     /// made between two short holds of it, and what it replaces is freed after the second.
     /// Stretched sampler audio and reverb impulse responses the project newly asks for follow
@@ -661,7 +681,7 @@ impl Session {
         audioedit::check(self);
         // Audio takes are cut and placed at the real tempo: Record armed to capture audio plays at full speed.
         let half_speed = self.half_speed_active();
-        let (project, bank, mode, metronome) = (self.project.clone(), self.bank.clone(), self.play_mode(), self.metronome);
+        let (project, bank, mode, metronome) = (self.heard_project(), self.bank.clone(), self.play_mode(), self.metronome);
         let (lead_in, count_bars, recording) = (self.lead_in(), self.record.precount_bars, self.live.armed);
         let start = if self.record.remember_start { self.live.start } else { 0.0 };
         let performing = (self.perform.on, f64::from(self.perform.home));
@@ -1018,6 +1038,12 @@ impl Session {
         Self::check_root(self.read_roots.as_ref(), path, Access::Read)
     }
 
+    /// Checks `path` against the session's write roots when confined, for a folder the command writes
+    /// into: the write root itself is such a folder, so it is allowed.
+    pub(crate) fn check_write_dir(&self, path: &std::path::Path) -> Result<std::path::PathBuf> {
+        Self::check_root(self.write_roots.as_ref(), path, Access::Write)
+    }
+
     /// Checks `path` against the session's write roots when confined.
     pub(crate) fn check_write(&self, path: &std::path::Path) -> Result<std::path::PathBuf> {
         let resolved = Self::check_root(self.write_roots.as_ref(), path, Access::Write)?;
@@ -1089,7 +1115,7 @@ impl Session {
         autoedit::leaving(self, id, params);
         // Record and playback as the command found them: a confined command that starts a take it
         // may not keep fails here, inside this command, so the rollback below undoes the whole of it.
-        let recording_before = (self.record_audio, self.live.armed, self.with_renderer(|r| r.playing));
+        let recording_before = (self.record_audio, self.live.armed, self.with_renderer(|r| r.playing), self.song_mode);
         let result = (cmd.run)(self, params).and_then(|value| self.confine_started_recording(recording_before).map(|()| value));
         if result.is_err() {
             // What it let go of comes back as it was.
@@ -1104,6 +1130,8 @@ impl Session {
             // command made or moved before it failed. A save that failed stored nothing either.
             (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (unstored, selected, armed);
             self.pattern_ids = pattern_ids;
+            // The renderer heard the refused command's project and transport before it was put back: it hears the restored one.
+            self.sync();
             return result;
         }
         // A script running starts its one step from what was saved too, the states it loaded aside.
@@ -1255,14 +1283,16 @@ impl Session {
     /// without write folders, undoes the command: audio recording, Record and playback go back to
     /// `before`, and playback the command started is stopped.
     /// `before` is audio recording, Record and playback as they were when the command began.
-    fn confine_started_recording(&mut self, before: (bool, bool, bool)) -> Result<()> {
-        let (audio_before, armed_before, playing_before) = before;
+    fn confine_started_recording(&mut self, before: (bool, bool, bool, bool)) -> Result<()> {
+        let (audio_before, armed_before, playing_before, song_before) = before;
         let recording = self.record_audio && self.live.armed;
         let playing = self.with_renderer(|r| r.playing);
-        // Audio recording with the song playing: a record marker may arm Record during this playback,
-        // and the take it starts is written where the pinned folders allow, so they are pinned now.
-        let armable = self.record_audio && playing;
-        let started = armable || (recording && (!(audio_before && armed_before) || (!playing_before && playing)));
+        // A take this command starts: Record armed or audio recording switched on by it, or playback it
+        // begins while audio recording is on (a record marker may arm Record during that playback, so its
+        // folders are pinned now). Playback that was already running is not this command's: an unrelated
+        // command during it takes no grant.
+        let started_playback = !playing_before && playing && self.record_audio;
+        let started = started_playback || (recording && !(audio_before && armed_before));
         if !started || (self.read_roots.is_none() && self.write_roots.is_none()) {
             return Ok(());
         }
@@ -1271,7 +1301,7 @@ impl Session {
             if !playing_before && self.with_renderer(|r| r.playing) {
                 self.with_renderer(|r| r.stop());
             }
-            (self.record_audio, self.live.armed) = (audio_before, armed_before);
+            (self.record_audio, self.live.armed, self.song_mode) = (audio_before, armed_before, song_before);
             self.sync();
         })
     }

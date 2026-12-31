@@ -1172,6 +1172,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Each confined request's take keeps its own folders: a later request that pins a wider folder does
+    /// not replace the earlier pin. A replacement would accept a recordings folder outside the first
+    /// request's folder; here it is refused, and both sets stay pinned.
+    #[test]
+    fn independent_confined_takes_keep_each_requests_folders() {
+        let (mut s, dir) = session("independent-grants");
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        s.record_audio = true;
+        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
+        s.pin_record_roots(std::slice::from_ref(&inside)).unwrap();
+        s.pin_record_roots(std::slice::from_ref(&dir)).unwrap();
+        assert!(s.recordings_dir().is_ok(), "a recordings folder inside both pinned folders is allowed");
+        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
+        assert!(s.recordings_dir().is_err(), "the first request's folder still refuses a take outside it");
+        assert_eq!(s.record_roots, vec![vec![inside.clone()], vec![dir.clone()]], "each request's folders are kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A take name that links outside the write roots is skipped like an occupied one: the take is
     /// kept under the next name and the link's target is not written.
     #[cfg(unix)]
@@ -1204,8 +1224,14 @@ mod tests {
         s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
         s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
         let project = s.project.clone();
+        let (song, selected) = (s.song_mode, (s.pattern, s.channel, s.insert));
+        let history = s.history();
         assert!(s.execute("tools.recordAudio", &json!({})).is_err(), "a take outside the write folders is refused");
         assert!(!s.record_audio && !s.live.armed, "audio recording and Record are as they were");
+        assert_eq!(s.song_mode, song, "the song mode is as it was: one-click recording switches it to Song");
+        assert_eq!((s.pattern, s.channel, s.insert), selected, "the selection is as it was");
+        assert_eq!(s.history(), history, "the undo history is as it was");
+        assert!(!s.with_renderer(|r| r.playing), "playback the command began is stopped");
         assert!(std::sync::Arc::ptr_eq(&project, &s.project), "the project is as it was");
         let _ = std::fs::remove_dir_all(&dir);
     }

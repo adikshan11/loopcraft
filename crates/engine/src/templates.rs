@@ -70,8 +70,15 @@ pub(crate) fn start(s: &mut Session, template: &Template) {
     s.record_audio |= template.record_audio;
 }
 
+/// Starts the built-in template `id`. A confined session starts none: a starter may record, and is outside its grants.
 fn open(s: &mut Session, id: &str) -> Result<Value> {
-    start(s, find(id).ok_or_else(|| Error::NotFound(format!("template '{id}'")))?);
+    let template = find(id).ok_or_else(|| Error::NotFound(format!("template '{id}'")))?;
+    // Refused before anything changes: a confined session starts only the built-in 'basic' or 'empty'
+    // project, and a starter that records would start a take with the project, history and path replaced.
+    if s.read_roots.is_some() {
+        return Err(Error::BadParam(format!("a confined session cannot start the '{}' template", template.title)));
+    }
+    start(s, template);
     Ok(Value::Null)
 }
 

@@ -590,7 +590,7 @@ pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> 
             Some(into) => into,
             None => {
                 // Only check write access when the package actually needs to unpack samples.
-                s.check_write(beside)?;
+                s.check_write_dir(beside)?;
                 unpack.insert(Unpack::new(Path::new(path), stem).map_err(|e| io(&format_args!("cannot make a folder to unpack into: {e}")))?)
             }
         };

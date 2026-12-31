@@ -632,18 +632,16 @@ fn kind_param(p: &Value) -> Result<Option<PluginKind>> {
     text(p, "kind").map(|id| PluginKind::from_id(id).ok_or_else(|| Error::BadParam(format!("unknown plugin kind '{id}'")))).transpose()
 }
 
-/// Lists the factory presets, then the user's, of the kind asked for; refused for a confined session,
-/// because the user's presets are read from folders outside its grants.
+/// Lists the factory presets, then the user's, of the kind asked for. A confined session always gets
+/// the factory ones (they read no file), and its user's only when its read roots include the preset
+/// folder: otherwise the user's are left out, and the folder is not read.
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
-    // The user's preset folders are outside a confined session's grants, and listing them reads them.
-    if s.read_roots.is_some() {
-        return Err(Error::BadParam("preset.list also lists the user's presets, which are outside the agent's file grants".into()));
-    }
     let kind = kind_param(p)?;
     let wanted = |k: PluginKind| kind.is_none_or(|kind| kind == k);
     let entry = |kind: PluginKind, name: &str, user: bool| json!({"kind": kind.id(), "name": name, "user": user});
+    let roots = s.read_roots.clone();
     let factory = FACTORY.iter().filter(|pr| wanted(pr.kind)).map(|pr| entry(pr.kind, pr.name, false));
-    Ok(factory.chain(userpresets::all().iter().filter(|(kind, _)| wanted(*kind)).map(|(kind, name)| entry(*kind, name, true))).collect())
+    Ok(factory.chain(userpresets::all_for(roots.as_ref()).iter().filter(|(kind, _)| wanted(*kind)).map(|(kind, name)| entry(*kind, name, true))).collect())
 }
 
 /// Resets the plugin to its defaults (keeping the files it plays), then applies the preset: the
@@ -761,6 +759,7 @@ mod tests {
         assert_eq!(s.project.channels[channel as usize].plugin, preset(PluginKind::Additive, "Bell").unwrap());
     }
 
+    /// A piano is added, edited, automated, given presets and kept in a project file like any instrument.
     #[test]
     fn a_piano_is_added_edited_automated_and_kept_like_any_instrument() {
         use loopcraft_project::piano;
@@ -789,5 +788,42 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(*s.project, *saved);
         assert_eq!(s.project.channels[channel].plugin.kind, PluginKind::Piano);
+    }
+
+    /// A confined session lists its factory presets always, and the user's only when its read roots
+    /// include the preset folder (allowed side). Outside its grants the user's are left out, and a
+    /// preset it names gets the same answer as one that does not exist (refused side).
+    #[test]
+    fn a_confined_list_shows_the_user_presets_only_inside_its_grants() {
+        crate::scope::isolate();
+        let dir = std::env::temp_dir().join(format!("loopcraft-engine-{}-preset-list", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (granted, denied) = (dir.join("granted"), dir.join("denied"));
+        std::fs::create_dir_all(&granted).unwrap();
+        std::fs::create_dir_all(&denied).unwrap();
+        crate::autosave::set_data_dir(granted.join("data"));
+        let mut owner = Session::default();
+        owner.execute("channel.add", &json!({"kind": "pluck"})).unwrap();
+        owner.execute("preset.save", &json!({"name": "Grantleaf"})).unwrap();
+
+        let confined = |folder: &std::path::Path| {
+            let roots = Roots::required(&[folder.to_path_buf()], &[folder.to_path_buf()]).unwrap();
+            Session::default().with_read_roots(roots)
+        };
+        let mut inside = confined(&granted);
+        let listed = inside.execute("preset.list", &json!({"kind": "pluck"})).unwrap();
+        assert!(listed.as_array().unwrap().contains(&json!({"kind": "pluck", "name": "Grantleaf", "user": true})), "{listed}");
+        inside.execute("channel.add", &json!({"kind": "pluck"})).unwrap();
+        inside.execute("preset.apply", &json!({"name": "grantleaf"})).unwrap();
+
+        let mut outside = confined(&denied);
+        let listed = outside.execute("preset.list", &json!({"kind": "pluck"})).unwrap();
+        assert!(listed.as_array().unwrap().iter().all(|entry| entry["user"] == false), "no user preset is listed: {listed}");
+        assert!(!listed.to_string().contains("Grantleaf"));
+        outside.execute("channel.add", &json!({"kind": "pluck"})).unwrap();
+        let present = outside.execute("preset.apply", &json!({"name": "Grantleaf"})).unwrap_err().to_string();
+        let absent = outside.execute("preset.apply", &json!({"name": "Nowhere"})).unwrap_err().to_string();
+        assert_eq!(present.replace("Grantleaf", "NAME"), absent.replace("Nowhere", "NAME"), "a denied name looks like an absent one");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

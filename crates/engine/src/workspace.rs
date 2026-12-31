@@ -213,6 +213,11 @@ pub fn backup_folder() -> Option<PathBuf> {
     prefs::with(|p| Some(&p.workspace.backup_folder).filter(|f| !f.is_empty()).map(PathBuf::from)).or_else(|| Some(data_folder()?.join("backups")))
 }
 
+/// Whether a save keeps a copy of the project it replaces: none does when `backups_keep` is 0.
+pub fn keeps_backups() -> bool {
+    prefs::with(|p| p.workspace.backups_keep) > 0
+}
+
 fn files(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = window(s, p, Window::Files)?;
     let prefs = s.prefs();

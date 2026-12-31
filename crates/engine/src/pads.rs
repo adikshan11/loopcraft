@@ -142,12 +142,17 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(described(plugin, pad))
 }
 
+/// Fills the pads from the audio files of a folder, in name order. A confined session reads only the files
+/// its read roots allow.
 fn from_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?.to_string();
     let io = |e: std::io::Error| Error::Io(format!("{path}: {e}"));
+    // An entry is probed only once the grants allow reading it: a link out of them is never followed.
+    let read_roots = s.read_roots.clone();
     let audio = |file: &std::path::PathBuf| {
         let ext = file.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
-        file.is_file() && ext.is_some_and(|ext| loopcraft_audiofile::EXTENSIONS.contains(&ext.as_str()))
+        let allowed = read_roots.as_ref().is_none_or(|roots| roots.check(file, craft_mcp::roots::Access::Read).is_ok());
+        allowed && ext.is_some_and(|ext| loopcraft_audiofile::EXTENSIONS.contains(&ext.as_str())) && file.is_file()
     };
     let mut files: Vec<String> = std::fs::read_dir(&path)
         .map_err(io)?

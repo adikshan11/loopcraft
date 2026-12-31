@@ -1138,16 +1138,19 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let out =
         text(p, "out").map(str::to_string).or_else(|| dialog.as_ref().map(|b| b.out.clone())).filter(|o| !o.is_empty()).unwrap_or_else(|| processed(&folder));
     s.check_read(Path::new(&folder))?;
-    s.check_write(Path::new(&out))?;
+    s.check_write_dir(Path::new(&out))?;
     let edits = batch_edits(s, p)?;
     let io = |e: std::io::Error| Error::Io(format!("{folder}: {e}"));
     let same = |a: &str, b: &str| std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b);
     if same(&folder, &out) || Path::new(&folder) == Path::new(&out) {
         return Err(Error::BadParam("the files go into another folder: the originals are never written over".into()));
     }
+    // An entry is probed only once the grants allow reading it: a link out of them is never followed.
+    let read_roots = s.read_roots.clone();
     let audio_file = |path: &PathBuf| {
         let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
-        path.is_file() && loopcraft_audiofile::EXTENSIONS.contains(&ext.as_str())
+        let allowed = read_roots.as_ref().is_none_or(|roots| roots.check(path, craft_mcp::roots::Access::Read).is_ok());
+        allowed && path.is_file() && loopcraft_audiofile::EXTENSIONS.contains(&ext.as_str())
     };
     let mut files: Vec<PathBuf> = std::fs::read_dir(&folder).map_err(io)?.filter_map(|e| e.ok().map(|e| e.path())).filter(audio_file).take(MAX_BATCH).collect();
     files.sort();
@@ -1156,7 +1159,7 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let label = format!("Process {}", Path::new(&folder).file_name().and_then(|n| n.to_str()).unwrap_or("folder"));
     let count = files.len();
-    let (read_roots, write_roots) = (s.read_roots.clone(), s.write_roots.clone());
+    let write_roots = s.write_roots.clone();
     let out = jobs::run(s, p, label, None, |_| Ok(BatchJob::new(files, PathBuf::from(out), edits).with_roots(read_roots, write_roots)))?;
     s.view.audio_editor.batch = None;
     let mut value = out.value;

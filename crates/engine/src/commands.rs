@@ -583,18 +583,23 @@ fn save_path(s: &Session, p: &Value) -> Result<String> {
     Ok(path)
 }
 
-/// Saves the open project to its path. A confined session may overwrite a project only when the backup
-/// of what it replaces lands inside its write folders.
+/// Saves the open project to its path. An overwrite keeps a copy of the project it replaces, when backups
+/// are kept at all: a confined session overwrites only when it may make that copy, that is when it may
+/// read the project it replaces and the backup folder is inside its write folders.
 fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
     let path = save_path(s, p)?;
-    // An overwrite keeps a backup in the backup folder, which is outside the write folders unless
-    // the session's roots say otherwise: a confined session overwrites only when that folder is inside them.
-    if let Some(roots) = &s.write_roots
-        && std::path::Path::new(&path).is_file()
-        && let Some(backups) = crate::workspace::backup_folder()
-        && roots.check(&backups, craft_mcp::roots::Access::Write).is_err()
-    {
-        return Err(Error::BadParam(format!("cannot overwrite {path}: its backup would go to {}, outside the write folders", backups.display())));
+    if std::path::Path::new(&path).is_file() && crate::workspace::keeps_backups() {
+        if let Some(roots) = &s.read_roots
+            && roots.check(std::path::Path::new(&path), craft_mcp::roots::Access::Read).is_err()
+        {
+            return Err(Error::BadParam(format!("cannot overwrite {path}: its backup would copy a project outside the read folders")));
+        }
+        if let Some(roots) = &s.write_roots
+            && let Some(backups) = crate::workspace::backup_folder()
+            && roots.check(&backups, craft_mcp::roots::Access::Write).is_err()
+        {
+            return Err(Error::BadParam(format!("cannot overwrite {path}: its backup would go to {}, outside the write folders", backups.display())));
+        }
     }
     let json = project_bytes(s)?;
     let out = crate::workspace::write_project(&path, &json).map_err(|e| Error::Io(format!("{path}: {e}")))?;
@@ -1431,12 +1436,20 @@ pub(crate) fn toggle(s: &mut Session, p: &Value, pick: fn(&mut View) -> &mut boo
 
 // ---- more file commands ----
 
+/// Starts a project from a template named by `template` (`basic` and `empty` by default): one of the
+/// built-in ones, a starter, or with `own`, one of the user's. A confined session starts only `basic` or `empty`.
 fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
     // What loading one of the user's had to say, as opening a project says it.
     let said = |warnings: Vec<String>| if warnings.is_empty() { Value::Null } else { json!({"warnings": warnings}) };
     let name = text(p, "template").unwrap_or("empty");
+    let own = flag(p, "own")? == Some(true);
+    // A confined session starts only the two built-in projects: the user's templates (and starters that
+    // a folder of theirs can shadow) are read from folders its grants do not cover.
+    if s.read_roots.is_some() && (own || !matches!(name, "basic" | "empty")) {
+        return Err(Error::BadParam("a confined session starts only the built-in 'basic' or 'empty' project".into()));
+    }
     // A template of the user's, as File ▸ New from template lists them: whatever its name, never a built-in one.
-    if flag(p, "own")? == Some(true) {
+    if own {
         let yours = crate::bounce::templates();
         let project = crate::bounce::own_template(name).ok_or_else(|| {
             Error::NotFound(format!("template of yours '{name}' (yours are: {})", if yours.is_empty() { "none".into() } else { yours.join(", ") }))
