@@ -138,21 +138,31 @@ mod tests {
         s.write_roots = roots();
         let loaded = s.execute("channel.loadState", &json!({"channel": s.channel, "path": path.to_str().unwrap()}));
         assert!(loaded.is_ok(), "a confined load of a relative plugin path succeeds once it is settled: {loaded:?}");
-        let settled = crate::hosting::settle_path(crate::hosting::base_of(s.path.as_deref()).as_deref(), "knobs.clap");
-        assert_ne!(settled, "knobs.clap", "the settled path is not the relative one");
+        // Written out here, not derived with the production helper: the relative name lands in the project's folder.
+        let expected = project.join("knobs.clap").to_string_lossy().into_owned();
         let hosted = s.project.channels[s.channel].plugin.hosted.clone();
-        assert_eq!(hosted.as_ref().map(|h| h.path.as_str()), Some(settled.as_str()), "the plugin is settled onto the project folder");
+        assert_eq!(hosted.as_ref().map(|h| h.path.as_str()), Some(expected.as_str()), "the plugin is settled onto the project folder");
         for _ in 0..500 {
-            if crate::test_plugins::loaded().contains(&settled) {
+            if crate::test_plugins::loaded().contains(&expected) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(
-            crate::test_plugins::loaded().contains(&settled),
-            "the renderer loaded the settled path, not the state's folder: {:?}",
+            crate::test_plugins::loaded().contains(&expected),
+            "the renderer's loader was asked for the project's plugin: {:?}",
             crate::test_plugins::loaded()
         );
+        // The loaded channel's uid is the one the session adopted; the plugin must be hosted under it in the renderer.
+        let uid = hosted.map_or(0, |h| h.uid);
+        assert_ne!(uid, 0, "the loaded plugin has a uid of its own");
+        for _ in 0..500 {
+            if s.with_renderer(|r| r.hosts().get(uid).is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(s.with_renderer(|r| r.hosts().get(uid).is_some()), "the adopted plugin is hosted in the renderer");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

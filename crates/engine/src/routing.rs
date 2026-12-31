@@ -1532,10 +1532,20 @@ mod tests {
             Session { path: Some(dir.join("song.loopproj").to_str().unwrap().to_string()), read_roots: roots(), write_roots: roots(), ..Session::default() };
         let loaded = s.execute("mixer.loadState", &json!({"insert": 1, "path": path.to_str().unwrap()}));
         assert!(loaded.is_ok(), "a confined mixer load of a relative effect path succeeds once it is settled: {loaded:?}");
-        let settled = crate::hosting::settle_path(crate::hosting::base_of(s.path.as_deref()).as_deref(), "knobs.clap");
-        assert_ne!(settled, "knobs.clap", "the settled path is not the relative one");
+        // Written out here, not derived with the production helper: the relative name lands in the project's folder.
+        let expected = dir.join("knobs.clap").to_string_lossy().into_owned();
         let hosted = s.project.mixer[1].effects.first().and_then(|e| e.plugin.hosted.clone());
-        assert_eq!(hosted.as_ref().map(|h| h.path.as_str()), Some(settled.as_str()), "the effect is settled onto the project folder");
+        assert_eq!(hosted.as_ref().map(|h| h.path.as_str()), Some(expected.as_str()), "the effect is settled onto the project folder");
+        // The loaded effect's uid is the one the session adopted; it must be hosted under that uid in the renderer.
+        let uid = hosted.map_or(0, |h| h.uid);
+        assert_ne!(uid, 0, "the loaded effect has a uid of its own");
+        for _ in 0..500 {
+            if s.with_renderer(|r| r.hosts().get(uid).is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(s.with_renderer(|r| r.hosts().get(uid).is_some()), "the adopted effect is hosted in the renderer");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

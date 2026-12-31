@@ -1791,6 +1791,10 @@ fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
     }
     let merged = parts.iter_mut().map(|part| part.settle(&feeds)).sum();
     r.lost("controller changes of MIDI channels merged into a channel that follows another's", merged);
+    // A new project replaces the open one: a refused replacement is checked before a SoundFont is read into the session.
+    if o.mode == Mode::NewProject {
+        s.check_replacement()?;
+    }
     let font = font(s, &o.soundfont)?;
     let file = Source { smf: &smf, name: &name, font: font.as_deref() };
     let made = if o.mode == Mode::NewProject {
@@ -2244,6 +2248,10 @@ pub(crate) fn export_midi_with(s: &mut Session, p: &Value, publish: Publish) -> 
     publish(std::path::Path::new(path), &bytes).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     Ok(r.onto(json!({"path": path, "tracks": smf.tracks.len(), "notes": notes, "tempo_changes": smf.tempos.len().saturating_sub(1)})))
 }
+
+#[cfg(test)]
+#[path = "../../audiofile/src/sf2_fixture.rs"]
+mod sf2_fixture;
 
 #[cfg(test)]
 #[path = "tests_midiio.rs"]

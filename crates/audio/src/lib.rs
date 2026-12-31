@@ -1243,6 +1243,11 @@ impl Renderer {
         std::mem::take(&mut self.record)
     }
 
+    /// Whether a record marker was passed and no caller has taken it yet (see [`Renderer::take_record`]).
+    pub fn record_pending(&self) -> bool {
+        self.record
+    }
+
     pub fn play(&mut self) {
         self.recording_start = self.recording.then_some(self.pos);
         self.stopped_at = None;

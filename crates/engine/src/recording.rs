@@ -1890,6 +1890,154 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Renders until playback stops by itself: a stop or pause marker, or the end of the song.
+    fn render_until_stopped(s: &mut Session) {
+        let mut block = vec![0.0_f32; 512];
+        for _ in 0..20_000 {
+            s.with_renderer(|r| r.render(&mut block));
+            if !s.with_renderer(|r| r.playing) {
+                return;
+            }
+        }
+    }
+
+    /// A song with a record marker ahead, armed as MIDI only: the arm keeps the folders a confined seek gave playback.
+    /// The project sits outside those folders, so enabling audio is refused: its recordings folder is not covered.
+    fn midi_armed_song(name: &str) -> (Session, PathBuf, PathBuf, PathBuf) {
+        let (mut s, dir, inside, outside) = marker_song(name);
+        s.record_audio = false;
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        s.execute("transport.seek", &json!({"tick": 200})).unwrap();
+        s.write_roots = None;
+        assert!(play_past_record(&mut s), "the song passes the record marker");
+        s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).unwrap();
+        assert_eq!(s.marker_grants, Some(vec![inside.canonicalize().unwrap()]), "the MIDI arm keeps the folders the seek gave");
+        (s, dir, inside, outside)
+    }
+
+    /// A refused audio enable keeps the marker's folders, so a retry with wider roots still pins only the marker's folder.
+    #[test]
+    fn a_refused_audio_enable_keeps_the_marker_folders_for_a_wider_retry() {
+        let (mut s, dir, inside, outside) = midi_armed_song("marker-refused-wider");
+        assert!(s.execute("options.recordAudio", &json!({"on": true})).is_err(), "enabling audio beside a project outside the folders is refused");
+        assert!(!s.record_audio, "the refusal turns audio back off");
+        assert_eq!(s.marker_grants, Some(vec![inside.canonicalize().unwrap()]), "the refusal keeps the folders for the next request");
+        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
+        s.write_roots = Some(Roots::new(&[], &[inside.clone(), outside.clone()]).unwrap());
+        s.execute("options.recordAudio", &json!({"on": true})).unwrap();
+        let pinned = s.record_roots.concat();
+        assert!(pinned.contains(&inside.canonicalize().unwrap()), "the wider retry pins the marker's folder");
+        assert!(!pinned.contains(&outside.canonicalize().unwrap()), "the wider retry does not pin the folder it was widened to");
+        assert_eq!(s.marker_grants, None, "a pinned take holds its folders");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A refused audio enable keeps the marker's folders, so a retry from the desktop still pins only the marker's folder.
+    #[test]
+    fn a_refused_audio_enable_keeps_the_marker_folders_for_a_desktop_retry() {
+        let (mut s, dir, inside, outside) = midi_armed_song("marker-refused-desktop");
+        assert!(s.execute("options.recordAudio", &json!({"on": true})).is_err(), "enabling audio beside a project outside the folders is refused");
+        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
+        s.execute("options.recordAudio", &json!({"on": true})).unwrap();
+        let pinned = s.record_roots.concat();
+        assert!(pinned.contains(&inside.canonicalize().unwrap()), "the desktop retry pins the marker's folder");
+        assert!(!pinned.contains(&outside.canonicalize().unwrap()), "the desktop retry pins no other folder");
+        assert_eq!(s.marker_grants, None, "a pinned take holds its folders");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A confined quantised seek queues a jump past a stop marker. A pause before the jump's line keeps that queue and the
+    /// seek's folders; an unconfined resume keeps them too; the record marker the song then reaches pins its take to them.
+    #[test]
+    fn a_pause_before_a_queued_jump_keeps_the_seek_folders_until_the_record_marker_is_reached() {
+        let (mut s, dir) = session("pause-before-jump");
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
+        s.record_audio = true;
+        s.execute("playlist.quantizeJumps", &json!({"value": "bar"})).unwrap();
+        s.execute("marker.add", &json!({"kind": "pause", "tick": 200})).unwrap();
+        s.execute("marker.add", &json!({"kind": "record", "tick": 700})).unwrap();
+        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
+        s.execute("transport.seek", &json!({"tick": 100})).unwrap();
+        s.execute("transport.play", &json!({})).unwrap();
+        let folders = Some(vec![inside.canonicalize().unwrap()]);
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        s.execute("transport.seek", &json!({"tick": 600})).unwrap();
+        assert_eq!(s.with_renderer(|r| r.jump_target()).map(|j| j.1), Some(600.0), "the confined seek queues a jump to tick 600");
+        assert_eq!(s.playback_grants, folders, "the confined seek grants its folder");
+        s.write_roots = None;
+        render_until_stopped(&mut s);
+        assert!(!s.with_renderer(|r| r.playing), "the pause marker stops playback before the jump's line");
+        assert_eq!(s.with_renderer(|r| r.jump_target()).map(|j| j.1), Some(600.0), "the pause keeps the queued jump");
+        assert_eq!(s.playback_grants, folders, "the pause keeps the folders");
+        s.execute("transport.play", &json!({})).unwrap();
+        assert_eq!(s.playback_grants, folders, "an unconfined resume does not discard them");
+        assert!(play_past_record(&mut s), "the song reaches the record marker past the jump");
+        s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).unwrap();
+        let pinned = s.record_roots.concat();
+        assert!(pinned.contains(&inside.canonicalize().unwrap()), "the take is pinned to the seek's folder");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A passed record flag that no caller has taken keeps a confined seek's folders across a stop, whatever the command
+    /// that runs; only once the desktop has taken the flag, with playback idle, do they go.
+    #[test]
+    fn a_passed_record_flag_keeps_the_seek_folders_across_a_stop_until_the_desktop_takes_it() {
+        let (mut s, dir) = session("record-then-stop");
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
+        s.record_audio = true;
+        s.execute("marker.add", &json!({"kind": "record", "tick": 300})).unwrap();
+        s.execute("marker.add", &json!({"kind": "stop", "tick": 400})).unwrap();
+        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
+        s.execute("transport.play", &json!({})).unwrap();
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        s.execute("transport.seek", &json!({"tick": 100})).unwrap();
+        let folders = Some(vec![inside.canonicalize().unwrap()]);
+        assert_eq!(s.playback_grants, folders, "the confined seek grants its folder");
+        s.write_roots = None;
+        render_until_stopped(&mut s);
+        assert!(!s.with_renderer(|r| r.playing), "the stop marker stops playback");
+        assert!(s.with_renderer(|r| r.record_pending()), "the record marker was passed and no caller has taken it");
+        s.execute("mixer.set", &json!({"insert": 1, "volume": 0.3})).unwrap();
+        assert_eq!(s.playback_grants, folders, "an unrelated command with a flag pending keeps the folders");
+        s.with_renderer(|r| r.take_record());
+        s.execute("mixer.set", &json!({"insert": 1, "volume": 0.4})).unwrap();
+        assert_eq!(s.playback_grants, None, "once the flag is taken and playback is idle, the folders go");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A confined edit that runs the song past a record marker changes what playback reaches, so the take that marker
+    /// starts keeps the edit's folders. A mixer level in the same playback changes nothing.
+    #[test]
+    fn a_song_end_extended_past_a_record_marker_pins_its_folders_and_a_mixer_level_does_not() {
+        let (mut s, dir) = session("song-end-reach");
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
+        s.record_audio = true;
+        s.execute("playlist.addClip", &json!({"start": 0, "len": 240})).unwrap();
+        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
+        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
+        s.execute("transport.play", &json!({})).unwrap();
+        assert_eq!(s.playback_grants, None, "an unconfined play keeps no folders");
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        s.execute("mixer.set", &json!({"insert": 1, "volume": 0.3})).unwrap();
+        assert_eq!(s.playback_grants, None, "a mixer level changes nothing playback reaches");
+        s.execute("playlist.addClip", &json!({"start": 240, "len": 720})).unwrap();
+        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the clip that runs the song past the record marker keeps the folders");
+        s.write_roots = None;
+        assert!(play_past_record(&mut s), "the extended song reaches the record marker");
+        s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).unwrap();
+        assert!(s.record_roots.concat().contains(&inside.canonicalize().unwrap()), "the take the marker starts is pinned to the edit's folder");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Covered paths intersect: a held parent and a granted subfolder keep the subfolder, in either order.
     #[test]
     fn a_grant_intersects_by_covered_paths_so_a_subfolder_survives_a_wider_parent() {

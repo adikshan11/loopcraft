@@ -2769,6 +2769,29 @@ fn a_confined_midi_import_as_a_new_project_is_refused_while_a_take_is_open() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A refused new-project import reads no SoundFont into the session: the font it named stays uncached, and the project
+/// stays as it was. The font is a real one, so an import that cached it first would have done so.
+#[test]
+fn a_refused_new_project_import_caches_no_soundfont() {
+    let dir = folder("midi-new-project-font-refused");
+    let path = dir.join("one.mid");
+    std::fs::write(&path, raw_midi(96, &[vec![(0, &[0x90, 60, 100][..]), (96, &[0x80, 60, 0][..])]])).unwrap();
+    let font = dir.join("gm.sf2");
+    std::fs::write(&font, sf2_fixture::tiny()).unwrap();
+    let font_name = font.to_str().unwrap().to_string();
+    let roots = || Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+    let mut s =
+        Session { path: Some(dir.join("song.loopproj").to_str().unwrap().to_string()), read_roots: roots(), write_roots: roots(), ..Session::default() };
+    s.set_take_open(true);
+    let before = s.project.clone();
+    assert!(s.soundfont(&font_name).is_none(), "nothing is cached before the import");
+    let imported = s.execute("file.importMidi", &json!({"path": path.to_str().unwrap(), "mode": "newProject", "soundfont": font_name}));
+    assert!(imported.is_err(), "the refused import is an error: {imported:?}");
+    assert!(s.soundfont(&font_name).is_none(), "the refused import caches no font into the session");
+    assert!(std::sync::Arc::ptr_eq(&s.project, &before), "the project stays as it was");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An import into a pattern is not a project replacement: it is allowed while a take is open.
 #[test]
 fn a_confined_midi_import_into_a_pattern_is_allowed_while_a_take_is_open() {

@@ -11,7 +11,7 @@ use craft_mcp::roots::{Access, Roots};
 use loopcraft_audio::{PlayMode, Renderer, SampleBank};
 pub use loopcraft_audio::{SPECTRUM_BINS, Snapshot};
 use loopcraft_dsp::{AudioBuffer, SoundFont};
-use loopcraft_project::{Plugin, PluginKind, Project};
+use loopcraft_project::{Marker, Plugin, PluginKind, Project, Tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -205,31 +205,20 @@ fn record_replacer(id: &str, replaced: bool) {
     }
 }
 
-/// What playback can reach: the project as the command found it (any change makes a new one, so a clip or song length
-/// counts), the loop, whether it plays, song mode, the audio-record setting, the seeks that moved the song position and the
-/// queued jump with where it goes. Playback itself advances the position, so the position is not compared.
-#[derive(Clone)]
+/// What playback can reach: the markers (a stop, pause, jump or record among them), the song's end (from its clips or its
+/// end marker), the loop, whether it plays, song mode, the audio-record setting, the seeks that moved the song position
+/// and the queued jump with where it goes. Playback itself advances the position, so the position is not compared, and
+/// a change that touches none of these (a mixer level, say) is not a change of reach.
+#[derive(Clone, PartialEq)]
 struct Reach {
-    project: Arc<Project>,
+    markers: Vec<Marker>,
+    song_len: Tick,
     loop_range: Option<(u32, u32)>,
     playing: bool,
     song_mode: bool,
     record_audio: bool,
     seeks: u64,
     jump: Option<(f64, f64)>,
-}
-
-impl PartialEq for Reach {
-    /// Two reaches are equal when they share the project (by pointer) and agree on everything else playback reads.
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.project, &other.project)
-            && self.loop_range == other.loop_range
-            && self.playing == other.playing
-            && self.song_mode == other.song_mode
-            && self.record_audio == other.record_audio
-            && self.seeks == other.seeks
-            && self.jump == other.jump
-    }
 }
 
 /// The folders both lists cover, sorted: a folder of one that lies inside a folder of the other is kept, so a parent and
@@ -1607,7 +1596,8 @@ impl Session {
     fn reach(&self) -> Reach {
         let (playing, seeks, jump) = self.with_renderer(|r| (r.playing, r.seek_count(), r.jump_target()));
         Reach {
-            project: Arc::clone(&self.project),
+            markers: self.project.markers.clone(),
+            song_len: self.project.song_len(),
             loop_range: self.loop_range,
             playing,
             song_mode: self.song_mode,
@@ -1617,32 +1607,30 @@ impl Session {
         }
     }
 
-    /// Remembers what a confined command grants the takes that playback starts later. A confined command that ran while
-    /// playback was running, or started it, and changed what playback can reach ([`Reach`]) sets `playback_grants` to the
-    /// write folders it was given. A second such command in the same playback keeps only the folders both were given, so
-    /// it never widens them. A command that leaves playback's reach alone, such as a browser search, changes nothing. An
-    /// unconfined command that starts or stops playback forgets them.
+    /// Whether playback is idle in the full sense: nothing plays, no jump waits for its line and no passed Record is still
+    /// to be taken by the desktop. Only then do the grants go; a pause, a queued jump or a pending record keeps them.
+    fn playback_idle(&self) -> bool {
+        self.with_renderer(|r| !r.playing && r.jump_target().is_none() && !r.record_pending())
+    }
+
+    /// Remembers what a confined command grants the takes that playback starts later. A confined command that changed
+    /// what playback can reach ([`Reach`]) sets `playback_grants` to the write folders it was given, narrowed by any
+    /// grants still held: a second such command keeps only the folders both were given, so it never widens them. A
+    /// command that leaves playback's reach alone, such as a browser search, changes nothing. The grants are forgotten
+    /// only when playback is idle in the full sense ([`Session::playback_idle`]), by any command.
     fn remember_playback_grants(&mut self, reach_before: &Reach) {
-        let playing = self.with_renderer(|r| r.playing);
-        // Playback that is not running (a command stopped it, confined or not) takes its grants with it.
-        if !playing {
+        if self.playback_idle() {
             self.playback_grants = None;
             return;
         }
-        let confined = self.read_roots.is_some() || self.write_roots.is_some();
-        if !confined {
-            if !reach_before.playing {
-                self.playback_grants = None;
-            }
+        if self.read_roots.is_none() && self.write_roots.is_none() {
             return;
         }
         if self.reach() == *reach_before {
             return;
         }
         let granted = self.write_roots.as_ref().map(|roots| roots.write().to_vec()).unwrap_or_default();
-        // A command that starts playback begins a new one: its folders are taken fresh, not narrowed by an earlier playback.
-        let held = if reach_before.playing { self.playback_grants.take() } else { None };
-        self.playback_grants = Some(match held {
+        self.playback_grants = Some(match self.playback_grants.take() {
             Some(held) => overlap(&held, &granted),
             None => granted,
         });
@@ -1669,7 +1657,8 @@ impl Session {
         }
         // Folders a marker arm kept while it recorded no audio pin the take that audio starts now, from the desktop or a
         // confined request alike. Record going off forgets them.
-        let marker_folders = if started { self.marker_grants.take() } else { None };
+        // The folders are kept until the pin succeeds: a refused start leaves them for the next request, wider or from the desktop.
+        let marker_folders = if started { self.marker_grants.clone() } else { None };
         if !self.live.armed {
             self.marker_grants = None;
         }
@@ -1678,6 +1667,7 @@ impl Session {
                 (self.record_audio, self.live.armed, self.song_mode) = (audio_before, armed_before, song_before);
             });
             if pinned.is_ok() {
+                self.marker_grants = None;
                 self.take_dir = self.recordings_dir().ok();
             }
             return pinned;
