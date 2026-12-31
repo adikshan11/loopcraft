@@ -1151,6 +1151,70 @@ fn a_refused_overwrite_names_the_remedy() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A project outside the read folders is refused without a word about the backup folder: changing it cannot help.
+#[test]
+fn a_project_outside_the_read_folders_is_not_sent_to_the_backup_folder() {
+    crate::scope::isolate();
+    let dir = std::env::temp_dir().join(format!("loopcraft-overwrite-outside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (grant, elsewhere) = (dir.join("grant"), dir.join("elsewhere"));
+    std::fs::create_dir_all(&grant).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let existing = elsewhere.join("song.loopproj");
+    std::fs::write(&existing, b"{}").unwrap();
+    let roots = craft_mcp::roots::Roots::required(std::slice::from_ref(&grant), std::slice::from_ref(&grant)).unwrap();
+    let mut s = Session::default().with_read_roots(roots);
+    let refused = s.execute("file.save", &json!({"path": existing.to_str().unwrap()})).unwrap_err();
+    let text = format!("{refused:?}");
+    assert!(text.contains("outside the read folders") && text.contains("save under a new name"), "{text}");
+    assert!(!text.contains("backup_folder") && !text.contains("options.set"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A backup folder outside the read folders is refused with the setting to change and both-roots remedy.
+#[test]
+fn a_backup_folder_outside_the_read_folders_names_the_remedy() {
+    crate::scope::isolate();
+    let dir = std::env::temp_dir().join(format!("loopcraft-overwrite-backup-read-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (grant, elsewhere) = (dir.join("grant"), dir.join("elsewhere"));
+    std::fs::create_dir_all(&grant).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let existing = grant.join("song.loopproj");
+    std::fs::write(&existing, b"{}").unwrap();
+    // The backup folder is a saved preference: set it before the session is held to the grants.
+    Session::default().execute("options.set", &json!({"backup_folder": elsewhere.to_str().unwrap()})).unwrap();
+    let roots = craft_mcp::roots::Roots::required(std::slice::from_ref(&grant), std::slice::from_ref(&grant)).unwrap();
+    let mut s = Session::default().with_read_roots(roots.clone()).with_write_roots(roots);
+    let refused = s.execute("file.save", &json!({"path": existing.to_str().unwrap()})).unwrap_err();
+    let text = format!("{refused:?}");
+    assert!(text.contains("options.set") && text.contains("backup_folder") && text.contains("inside both"), "{text}");
+    assert!(text.contains("outside the read folders") && text.contains("save under a new name"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A backup folder inside the read folders but outside the write folders is refused with the same remedy.
+#[test]
+fn a_backup_folder_outside_the_write_folders_names_the_remedy() {
+    crate::scope::isolate();
+    let dir = std::env::temp_dir().join(format!("loopcraft-overwrite-backup-write-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (grant, writes) = (dir.join("grant"), dir.join("writes"));
+    let backups = grant.join("backups");
+    std::fs::create_dir_all(&backups).unwrap();
+    std::fs::create_dir_all(&writes).unwrap();
+    let existing = grant.join("song.loopproj");
+    std::fs::write(&existing, b"{}").unwrap();
+    Session::default().execute("options.set", &json!({"backup_folder": backups.to_str().unwrap()})).unwrap();
+    let roots = craft_mcp::roots::Roots::required(std::slice::from_ref(&grant), std::slice::from_ref(&writes)).unwrap();
+    let mut s = Session::default().with_read_roots(roots.clone()).with_write_roots(roots);
+    let refused = s.execute("file.save", &json!({"path": existing.to_str().unwrap()})).unwrap_err();
+    let text = format!("{refused:?}");
+    assert!(text.contains("options.set") && text.contains("backup_folder") && text.contains("inside both"), "{text}");
+    assert!(text.contains("outside the write folders") && text.contains("save under a new name"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn undo_and_redo_keep_the_selected_mixer_track() {
     let name = |s: &Session| s.project.mixer[s.insert].name.clone();

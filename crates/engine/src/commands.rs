@@ -596,7 +596,7 @@ fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
             && roots.check(std::path::Path::new(&path), craft_mcp::roots::Access::Read).is_err()
         {
             return Err(Error::BadParam(format!(
-                "cannot overwrite {path}: its backup would copy a project outside the read folders; save under a new name, or choose a backup folder inside the read folders"
+                "cannot overwrite {path}: the project is outside the read folders, so its backup cannot be read; save under a new name instead"
             )));
         }
         // A confined save reads the backup index to rotate it, and may create the folder: the folder must be
@@ -606,7 +606,8 @@ fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
             && roots.check(&backups, craft_mcp::roots::Access::Read).is_err()
         {
             return Err(Error::BadParam(format!(
-                "cannot overwrite {path}: its backups are kept outside the read folders; choose a backup folder inside them, or save under a new name"
+                "cannot overwrite {path}: its backup folder {} is outside the read folders; set backup_folder with options.set to a folder inside both the read and the write folders, or save under a new name",
+                backups.display()
             )));
         }
         if let Some(roots) = &s.write_roots
@@ -614,7 +615,7 @@ fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
             && roots.check(&backups, craft_mcp::roots::Access::Write).is_err()
         {
             return Err(Error::BadParam(format!(
-                "cannot overwrite {path}: its backup would go to {}, outside the write folders; choose a backup folder inside them, or save under a new name",
+                "cannot overwrite {path}: its backup folder {} is outside the write folders; set backup_folder with options.set to a folder inside both the read and the write folders, or save under a new name",
                 backups.display()
             )));
         }

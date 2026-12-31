@@ -31,9 +31,13 @@ roots. `file.restoreBackup`, `file.backups`, `file.recover`, `file.revert`, `fil
 `options.set` on `recent_projects` are refused under automation roots. Direct desktop UI actions
 (such as clicking a Browser entry in the running window to preview it) are not confined by the
 CLI bridge's roots.
-`file.save` over an existing project under automation roots keeps a backup of the project it replaces. That overwrite is
-refused when the backup would be read or written outside the roots, or when the list of backups is a link. The refusal
-names the remedy: a backup folder inside the roots, or a new file name.
+`file.save` over an existing project under automation roots keeps a backup of the project it replaces. The project being
+overwritten must itself be inside a read root. The overwrite is also refused when the backup folder is outside the read
+roots or the write roots, or when the list of backups is a link. The backup folder is a saved user preference
+(`options.set` with `backup_folder`; an empty value means the default folder in the user data folder), so changing it
+also changes the desktop app. Each refusal names its remedy: a project outside the read roots is refused with "save under
+a new name" only; a backup folder problem is remedied by setting `backup_folder` through `options.set` to a folder inside
+both the read and the write roots, or by saving under a new name.
 
 To drive the real window, start the app with a control port and bridge to it:
 
