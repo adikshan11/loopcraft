@@ -113,6 +113,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A confined channel load of a state whose installed plugin lies inside the read roots succeeds, and the plugin
+    /// comes up in the renderer under the mock loader.
+    #[test]
+    fn a_confined_channel_state_with_an_installed_plugin_inside_its_read_roots_loads() {
+        crate::test_plugins::install();
+        let dir = std::env::temp_dir().join(format!("loopcraft-chanstate-confined-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hosted = loopcraft_project::Hosted {
+            path: dir.join("knobs.clap").to_string_lossy().into_owned(),
+            id: "knobs".into(),
+            name: "KNOBS".into(),
+            uid: 9410,
+            ..Default::default()
+        };
+        let state = Channel { plugin: loopcraft_project::Plugin::of_hosted(hosted, true), ..Channel::default() };
+        let path = dir.join("knobs.loopchan");
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let mut s = Session::default();
+        s.execute("channel.add", &json!({"kind": "pluck"})).unwrap();
+        s.read_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+        s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+        let loaded = s.execute("channel.loadState", &json!({"channel": s.channel, "path": path.to_str().unwrap()}));
+        assert!(loaded.is_ok(), "a confined load inside the read roots succeeds: {loaded:?}");
+        for _ in 0..500 {
+            if s.with_renderer(|r| r.hosts().get(9410).is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(s.with_renderer(|r| r.hosts().get(9410).is_some()), "the installed plugin comes up in the renderer");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_channel_state_round_trips_and_a_wild_or_foreign_file_does_no_harm() {
         let dir = std::env::temp_dir().join(format!("loopcraft-chanstate-{}", std::process::id()));

@@ -449,7 +449,15 @@ fn arm(s: &mut Session, p: &Value) -> Result<Value> {
         s.record_roots.clear();
     }
     let play = flag(p, "play")?.unwrap_or(true) && s.record.play_on_record;
+    // A record marker the song passes arms Record from the desktop with `marker` set: the take it starts is pinned to the
+    // folders the last confined command that ran during playback was granted (`playback_grants`), however it was reached.
+    let marker = flag(p, "marker")?.unwrap_or(false);
     s.live.armed = next;
+    if marker && next && !was {
+        if let Some(folders) = s.playback_grants.clone() {
+            s.pin_record_roots(&folders)?;
+        }
+    }
     if s.live.armed && !was && play && !s.with_renderer(|r| r.playing) {
         // The renderer hears that Record is armed before it starts, so a count-in or a wait happens.
         s.sync();

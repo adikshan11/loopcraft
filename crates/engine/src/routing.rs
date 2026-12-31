@@ -1512,6 +1512,41 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A confined mixer load of a track state whose installed effect lies inside the read roots succeeds, and the effect
+    /// comes up in the renderer under the mock loader.
+    #[test]
+    fn a_confined_mixer_state_with_an_installed_effect_inside_its_read_roots_loads() {
+        crate::test_plugins::install();
+        let dir = std::env::temp_dir().join(format!("loopcraft-mixer-confined-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hosted = loopcraft_project::Hosted {
+            path: dir.join("knobs.clap").to_string_lossy().into_owned(),
+            id: "knobs".into(),
+            name: "KNOBS".into(),
+            uid: 9411,
+            ..Default::default()
+        };
+        let mut state = serde_json::to_value(Insert::default()).unwrap();
+        state["effects"] =
+            json!([{ "plugin": serde_json::to_value(Plugin::of_hosted(hosted, false)).unwrap(), "enabled": true, "mix": 1.0, "smart_disable": false }]);
+        let path = dir.join("knobs.loopmix");
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let mut s = Session::default();
+        s.read_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+        s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+        let loaded = s.execute("mixer.loadState", &json!({"insert": 1, "path": path.to_str().unwrap()}));
+        assert!(loaded.is_ok(), "a confined mixer load inside the read roots succeeds: {loaded:?}");
+        assert_eq!(s.project.mixer[1].effects.len(), 1, "the effect is on the track");
+        for _ in 0..500 {
+            if s.with_renderer(|r| r.hosts().get(9411).is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(s.with_renderer(|r| r.hosts().get(9411).is_some()), "the installed effect comes up in the renderer");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A curve on an installed plugin parameter follows the plugin, and goes with it when the plugin is removed.
     #[test]
     fn a_curve_on_an_installed_plugins_parameter_follows_its_plugin_and_goes_with_it() {
@@ -1558,34 +1593,11 @@ mod tests {
         assert!(automated(&s).is_empty());
     }
 
+    /// A curve on an installed plugin parameter is checked against the session's own copy of the plugin, not another one.
     #[test]
     fn a_curve_on_an_installed_plugins_parameter_is_checked_against_the_sessions_own_copy() {
-        use loopcraft_audio::hosted::{self, Loader, Note, Param, Transport};
         use loopcraft_project::Hosted;
-        /// `knobs` lists Cutoff (3) and a Meter automation cannot drive (8); `silent` lists none.
-        /// Their default, 1 of 0..4, is half way along their own 0..1 (its units are its square, four times over).
-        struct Stand(bool);
-        impl hosted::Plugin for Stand {
-            fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
-            fn params(&self) -> Vec<Param> {
-                let param =
-                    |id, name: &str, automatable| Param { id, name: name.into(), min: 0.0, max: 4.0, default: 1.0, normal_default: 0.5, steps: 0, automatable };
-                if self.0 { vec![param(3, "Cutoff", true), param(8, "Meter", false)] } else { Vec::new() }
-            }
-        }
-        struct Loads;
-        impl Loader for Loads {
-            /// The stand-in loader: it loads the plugin the test entry names.
-            fn load(&self, entry: &Hosted, _: &[u8], _: f32, _: usize) -> std::result::Result<Box<dyn hosted::Plugin>, String> {
-                // Only these: every other plugin of the engine's tests still fails to load.
-                match entry.id.as_str() {
-                    "knobs" => Ok(Box::new(Stand(true))),
-                    "silent" => Ok(Box::new(Stand(false))),
-                    other => Err(format!("no plugin {other}")),
-                }
-            }
-        }
-        hosted::set_loader(Box::new(Loads));
+        crate::test_plugins::install();
         // Two sessions, each with its own plugin under the same uid.
         let session = |id: &str| {
             let mut s = Session::default();

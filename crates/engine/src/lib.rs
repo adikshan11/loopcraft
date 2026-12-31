@@ -175,6 +175,7 @@ pub enum Error {
 }
 
 impl std::fmt::Display for Error {
+    /// Writes the message a host shows for the error.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::UnknownCommand(id) => write!(f, "unknown command '{id}'"),
@@ -188,6 +189,16 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Why a confined command may not replace the project while a take is open or armed.
+const TAKE_PENDING_MESSAGE: &str = "a take is open or armed, and it is committed to the project it started in: another project cannot be opened, created or recovered from a confined request until it ends";
+
+/// The commands that replace the open project: a new, opened, recovered, restored or imported one.
+fn replaces_project(id: &str) -> bool {
+    matches!(id, "file.new" | "file.open" | "file.revert" | "file.openZip" | "file.recover" | "file.restoreBackup" | "file.importMidi")
+        || id.starts_with("file.newFromTemplate.")
+        || id.starts_with("file.openDemo.")
+}
 
 /// What the commands of one gesture share: the command and its `drag`.
 fn gesture_key(id: &str, params: &Value) -> Option<String> {
@@ -499,6 +510,10 @@ pub struct Session {
     pub(crate) take_dir: Option<std::path::PathBuf>,
     /// Set by `replace_project` and read by `run`: the command that ran replaced the project (see `run`).
     pub(crate) project_replaced: bool,
+    /// The write folders of the last confined command that ran while playback was running or started it. A take that
+    /// playback starts later (a record marker the song passes, a queued jump it lands on) is pinned to these, so it
+    /// commits only inside what that command was granted. An unconfined command that starts or stops playback clears it.
+    pub(crate) playback_grants: Option<Vec<std::path::PathBuf>>,
     pub project: Arc<Project>,
     /// Earlier states, oldest first, each with the label of the command that left it and whether
     /// that step put playlist tracks elsewhere: an undo or redo of such a step disarms the armed
@@ -631,6 +646,7 @@ impl Session {
             take_open: false,
             take_dir: None,
             project_replaced: false,
+            playback_grants: None,
             renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
             project,
             pattern_ids: Arc::default(),
@@ -1265,6 +1281,14 @@ impl Session {
     /// start, rolls the project, the selection and the armed track back to how they were.
     fn run(&mut self, id: &str, params: &Value) -> Result<Value> {
         let cmd = COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
+        let confined = self.read_roots.is_some() || self.write_roots.is_some();
+        let take_pending = self.take_open || self.live.armed;
+        // A confined command that replaces the project is refused before anything runs while a take is open or armed:
+        // replacing the project stops playback, cancels placing jobs and removes the recovery copy, and the take would be
+        // committed into the project that replaces it.
+        if confined && take_pending && replaces_project(id) {
+            return Err(Error::Io(TAKE_PENDING_MESSAGE.into()));
+        }
         // Everything a refused command may change beyond the project, the selection, the history and the playhead
         // (see `rollback`): taken before anything runs, put back in one place.
         let rolled = rollback::Rollback::take(self);
@@ -1291,7 +1315,6 @@ impl Session {
         // Record and playback as the command found them: a confined command that starts a take it
         // may not keep fails here, inside this command, so the rollback below undoes the whole of it.
         let recording_before = (self.record_audio, self.live.armed, self.with_renderer(|r| r.playing), self.song_mode);
-        let markers_before = self.project.markers.clone();
         // The playhead goes back too: a mode switch moves it to the start, which a refused take must not keep.
         let playhead_before = (self.live.start, self.with_renderer(|r| r.pos_ticks()));
         // The undo and redo steps go back too: a refused step (an undo or redo that restores a record marker) must not keep the step it took.
@@ -1300,22 +1323,19 @@ impl Session {
         let prefs_before = prefs::stored();
         // A take that is open or armed when the command runs is committed into the project it started in. A confined
         // command may not replace the project meanwhile: the bridge's open would receive the take (see `run` below).
-        let take_pending = self.take_open || self.live.armed;
-        let confined = self.read_roots.is_some() || self.write_roots.is_some();
         self.project_replaced = false;
         let ran = (cmd.run)(self, params);
         let replaced = std::mem::take(&mut self.project_replaced);
-        let ran = if replaced && confined && take_pending {
-            Err(Error::Io("a take is open or armed, and it is committed to the project it started in: another project cannot be opened or created from a confined request until it ends".into()))
-        } else {
-            ran
-        };
+        let ran = if replaced && confined && take_pending { Err(Error::Io(TAKE_PENDING_MESSAGE.into())) } else { ran };
         // Taken before the take check: a refused take puts the song mode back, so the mode the command left is read here.
         let mode_moved = self.song_mode != recording_before.3;
         // Only a take the grants refuse after the command ran undoes the preferences it saved: a command
         // that failed by itself keeps what it stored (`file.recent` removes a missing project and says so).
         let undo_prefs = ran.is_ok();
-        let result = ran.and_then(|value| self.confine_started_recording(recording_before, &markers_before).map(|()| value));
+        let result = ran.and_then(|value| self.confine_started_recording(recording_before).map(|()| value));
+        if result.is_ok() {
+            self.remember_playback_grants(recording_before.2);
+        }
         if result.is_err() {
             // What it let go of comes back as it was.
             self.unkept.clear();
@@ -1506,30 +1526,35 @@ impl Session {
         reply
     }
 
-    /// After a command in a confined session (read or write roots set): when it started a take, the take is pinned to the
+    /// Remembers what a confined command grants the takes that playback starts later: a confined command that ran while
+    /// playback was running, or started it, sets `playback_grants` to the write folders it was given. An unconfined command
+    /// that starts or stops playback forgets them. Unrelated commands are otherwise left alone.
+    fn remember_playback_grants(&mut self, playing_before: bool) {
+        let playing = self.with_renderer(|r| r.playing);
+        let confined = self.read_roots.is_some() || self.write_roots.is_some();
+        if !confined {
+            if playing != playing_before {
+                self.playback_grants = None;
+            }
+        } else if playing || playing_before {
+            self.playback_grants = Some(self.write_roots.as_ref().map(|roots| roots.write().to_vec()).unwrap_or_default());
+        }
+    }
+
+    /// After a command in a confined session (read or write roots set): when it starts a take, the take is pinned to the
     /// session's write folders. A refused folder, or a session without write folders, undoes the command: audio recording,
     /// Record and playback go back to `before`, and playback the command started is stopped.
-    /// `before` is audio recording, Record and playback as they were when the command began; `markers_before` the markers
-    /// then. A take starts when Record is armed or audio recording is switched on by the command, when playback begins
-    /// with audio recording on, or when unarmed playback with audio recording on can reach a record marker (the project
-    /// has one before or after the command). That one condition covers every command that moves playback (a seek, a marker
-    /// jump, a removed Stop marker, a loop change) without a list of them.
+    /// `before` is audio recording, Record, playback and song mode as they were when the command began. A take starts when
+    /// Record is armed by the command, or when the command has Record armed and makes playback run with audio recording on.
+    /// A take that playback starts later is pinned by `recopts` from `playback_grants`, not here.
     /// Clears the pins once no take can start: Record is off, nothing plays and the desktop has no take open.
-    fn confine_started_recording(&mut self, before: (bool, bool, bool, bool), markers_before: &[loopcraft_project::Marker]) -> Result<()> {
+    fn confine_started_recording(&mut self, before: (bool, bool, bool, bool)) -> Result<()> {
         let (audio_before, armed_before, playing_before, song_before) = before;
         let recording = self.record_audio && self.live.armed;
         let playing = self.with_renderer(|r| r.playing);
-        // Playback that the command begins while audio recording is on.
-        let started_playback = !playing_before && playing && self.record_audio;
-        // Audio recording switched on by `options.set` during playback that is already running.
-        let audio_switched_on = !audio_before && self.record_audio && playing;
-        // Unarmed playback with audio recording on, and a record marker in the project before or after the command.
-        let reaches_record = self.record_audio
-            && playing
-            && !self.live.armed
-            && (markers_before.iter().any(|marker| marker.kind == MarkerKind::Record)
-                || self.project.markers.iter().any(|marker| marker.kind == MarkerKind::Record));
-        let started = started_playback || audio_switched_on || reaches_record || (recording && !(audio_before && armed_before));
+        let arming = recording && !(audio_before && armed_before);
+        let playing_take = recording && playing && !(audio_before && armed_before && playing_before);
+        let started = arming || playing_take;
         // Pins last while Record is armed or playback runs (a marker may arm it). Once both have stopped, a
         // take that never came holds nothing, so a later request is not checked against this one's folders.
         if !self.live.armed && !playing && !self.take_open {
@@ -1814,5 +1839,44 @@ mod heard_plugin_tests {
         let problems = s.load_samples();
         assert!(!problems.iter().any(|p| p.contains("file grants")), "a grant that covers the file lifts the denial: {problems:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Stand-in installed plugins for the engine's unit tests, which share one loader: `knobs` lists Cutoff (3) and a Meter
+/// automation cannot drive (8); `silent` lists none. Their default, 1 of 0..4, is half way along their own 0..1.
+#[cfg(test)]
+pub(crate) mod test_plugins {
+    use loopcraft_audio::hosted::{self, Loader, Note, Param, Transport};
+    use loopcraft_project::Hosted;
+
+    pub(crate) struct Stand(bool);
+    impl hosted::Plugin for Stand {
+        /// Passes the audio through unchanged: the stand-in does no sound.
+        fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
+        /// The stand-in's parameters: two when it is loaded with them, none when it is not.
+        fn params(&self) -> Vec<Param> {
+            let param =
+                |id, name: &str, automatable| Param { id, name: name.into(), min: 0.0, max: 4.0, default: 1.0, normal_default: 0.5, steps: 0, automatable };
+            if self.0 { vec![param(3, "Cutoff", true), param(8, "Meter", false)] } else { Vec::new() }
+        }
+    }
+
+    struct Loads;
+    impl Loader for Loads {
+        /// Loads the stand-in for the known test plugin ids, and fails any other.
+        fn load(&self, entry: &Hosted, _: &[u8], _: f32, _: usize) -> std::result::Result<Box<dyn hosted::Plugin>, String> {
+            // Only these: every other plugin of the engine's tests still fails to load.
+            match entry.id.as_str() {
+                "knobs" => Ok(Box::new(Stand(true))),
+                "silent" => Ok(Box::new(Stand(false))),
+                other => Err(format!("no plugin {other}")),
+            }
+        }
+    }
+
+    /// Installs the stand-in loader for this test binary. The loader is set once per process, so every test that loads
+    /// a plugin installs this one.
+    pub(crate) fn install() {
+        let _ = hosted::set_loader(Box::new(Loads));
     }
 }

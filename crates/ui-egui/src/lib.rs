@@ -1990,7 +1990,7 @@ impl LoopcraftApp {
         // The song passed a record marker: recording starts there.
         if record && !self.session.live.armed {
             // Only arms: a stop marker may have stopped the song since, and it stays stopped.
-            self.exec("transport.record", json!({"on": true, "play": false}));
+            self.exec("transport.record", json!({"on": true, "play": false, "marker": true}));
         }
         self.load_meter.sample(self.now, self.heard.load.average);
         let playing = self.heard.playing;
