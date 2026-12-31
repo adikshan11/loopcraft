@@ -19,7 +19,7 @@ use crate::scope::Scoped;
 use crate::{COMMANDS as ALL, Error, Result, Session, Theme, autosave, bounce, gridkeys, views, workspace};
 
 pub const COMMANDS: &[Command] = &[
-    cmd("options.get", "Read the preferences", "", "", "", |s, _| Ok(json!(s.prefs()))),
+    cmd("options.get", "Read the preferences", "", "", "", |s, _| Ok(visible(s))),
     cmd(
         "options.set",
         "Change preferences",
@@ -983,11 +983,34 @@ fn commit(s: &mut Session, mut prefs: Prefs) -> Result<Value> {
         prefs.monitor_track = with(|p| p.monitor_track);
     }
     s.apply_prefs(&prefs);
-    let mut out = json!(s.prefs());
+    let mut out = visible(s);
     if let Err(e) = save(&prefs) {
         out["warning"] = json!(format!("not saved: {e}"));
     }
     Ok(out)
+}
+
+/// The preferences as the session may see them. A confined session sees no script's shortcut (the scripts
+/// folder is outside its grants) and only the recent projects its read roots allow, as its listing shows them.
+pub(crate) fn visible(s: &Session) -> Value {
+    let mut prefs = s.prefs();
+    if s.read_roots.is_some() {
+        prefs.script_shortcuts.clear();
+        prefs.recent_projects.retain(|path| s.check_read(std::path::Path::new(path)).is_ok());
+    }
+    json!(prefs)
+}
+
+/// Puts back the preferences a refused command saved, in memory and in the file. Returns whether they
+/// differed from `before`, so the session can take them back too.
+pub(crate) fn revert(before: &Prefs) -> bool {
+    if &stored() == before {
+        return false;
+    }
+    store(Some(before.clone()));
+    // A write that fails leaves the file as the refused command saved it: the same failure it reported.
+    let _ = save(before);
+    true
 }
 
 /// Sets the given preferences, checked and brought into range. A confined session sets no script's shortcut
@@ -2105,6 +2128,54 @@ pub(crate) mod tests {
         std::fs::remove_dir(&path).unwrap();
         store(None);
     }
+    /// A confined session with Record armed and no write folder cannot switch audio recording on: the refused
+    /// setting is not kept in the stored preferences, and the session is back as it was.
+    #[test]
+    fn a_refused_audio_recording_setting_is_not_kept() {
+        crate::scope::isolate();
+        let dir = std::env::temp_dir().join(format!("loopcraft-refused-audio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::autosave::set_data_dir(dir.join("data"));
+        store(None);
+        let roots = craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+        let mut s = Session::default().with_read_roots(roots);
+        s.live.armed = true;
+        assert!(s.execute("options.set", &json!({"record_audio": true})).is_err());
+        assert!(!stored().record_audio, "the refused setting is not stored");
+        assert!(!s.record_audio, "the session keeps audio recording off");
+        store(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A confined session's preferences show no script's shortcut, and only the recent projects it may read.
+    #[test]
+    fn a_confined_read_of_the_preferences_hides_scripts_and_other_projects() {
+        crate::scope::isolate();
+        let dir = std::env::temp_dir().join(format!("loopcraft-visible-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (allowed, denied) = (dir.join("allowed"), dir.join("denied"));
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&denied).unwrap();
+        crate::autosave::set_data_dir(dir.join("data"));
+        store(None);
+        let (kept, other) = (allowed.join("a.loopproj").to_string_lossy().to_string(), denied.join("b.loopproj").to_string_lossy().to_string());
+        let mut setup = Session::default();
+        setup.execute("options.set", &json!({"recent_projects": [other, kept.clone()]})).unwrap();
+        let mut saved = stored();
+        saved.script_shortcuts.insert("my-script".into(), "Ctrl+Shift+Y".into());
+        store(Some(saved));
+
+        let roots = craft_mcp::roots::Roots::required(std::slice::from_ref(&allowed), std::slice::from_ref(&allowed)).unwrap();
+        let mut s = Session::default().with_read_roots(roots);
+        let seen = s.execute("options.get", &json!({})).unwrap();
+        assert_eq!(seen["recent_projects"], json!([kept]), "only the projects the grants allow");
+        assert_eq!(seen["script_shortcuts"], json!({}), "no script's shortcut");
+        assert_eq!(stored().script_shortcuts.get("my-script").map(String::as_str), Some("Ctrl+Shift+Y"), "the stored shortcut is kept");
+        store(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A confined `file.recent` index counts the projects its read roots allow, as the listing shows them:
     /// index 0 is the first allowed one, even with a denied project before it, and a missing one is
     /// removed from the stored list at its own place.

@@ -443,8 +443,9 @@ impl Live {
 fn arm(s: &mut Session, p: &Value) -> Result<Value> {
     let was = s.live.armed;
     let next = flag(p, "on")?.unwrap_or(!was);
-    // A pin from an earlier confined request is dropped once nothing plays and this arm is off or a desktop one.
-    if !s.with_renderer(|r| r.playing) && (!next || s.write_roots.is_none()) {
+    // A pin from an earlier confined request is dropped by an unconfined arm once nothing plays. A confined
+    // disarm keeps them: the take it may still commit is checked against the folders its request pinned.
+    if !s.with_renderer(|r| r.playing) && s.read_roots.is_none() && s.write_roots.is_none() {
         s.record_roots.clear();
     }
     let play = flag(p, "play")?.unwrap_or(true) && s.record.play_on_record;

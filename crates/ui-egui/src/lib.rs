@@ -1027,6 +1027,12 @@ impl LoopcraftApp {
                     let trouble = file.trouble().map_or_else(String::new, |trouble| format!("{trouble}. "));
                     Err(format!("{trouble}{e}. The take is kept as it was recorded, in {}", file.keep()))
                 }
+                // A take an agent's pinned folders no longer cover (the project moved, or the grants changed) is
+                // kept where it was recorded, as a full disk keeps it, rather than discarded.
+                Err(e) if file.frames() > 0 && self.session.take_folder_refused() => {
+                    let trouble = file.trouble().map_or_else(String::new, |trouble| format!("{trouble}. "));
+                    Err(format!("{trouble}{e}. The take is kept as it was recorded, in {}", file.keep()))
+                }
                 // (A take the disk left empty is still told why.)
                 Err(e) => Err(file.trouble().map_or_else(|| e.to_string(), |trouble| format!("{e}: {trouble}"))),
             }

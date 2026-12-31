@@ -387,6 +387,26 @@ mod tests {
         set_installed(vec![found("synth", true), found("verb", false)]);
     }
 
+    /// A confined session whose read grants do not cover a plugin's file keeps the plugin in the project, and
+    /// names it in the result of the command that runs with it: it is not loaded.
+    #[test]
+    fn a_plugin_outside_the_read_grants_is_named_and_kept_unloaded() {
+        crate::scope::isolate();
+        let dir = std::env::temp_dir().join(format!("loopcraft-hosted-grant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+        let mut s = Session::default().with_read_roots(roots);
+        let outside = std::env::temp_dir().join("elsewhere-grant").join("maker.clap");
+        let hosted = Hosted { path: outside.to_string_lossy().into(), id: "synth".into(), name: "SYNTH".into(), uid: 7, ..Hosted::default() };
+        s.edit().channels[0].plugin = Plugin::of_hosted(hosted, true);
+        let out = s.execute("options.get", &json!({})).unwrap();
+        let named = out["warnings"].as_array().map(|list| list.iter().filter_map(Value::as_str).any(|w| w.starts_with("SYNTH: its plugin file is outside")));
+        assert_eq!(named, Some(true), "the plugin is named in the result");
+        assert_eq!(s.project.hosted().count(), 1, "the project keeps the plugin's entry");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_state_goes_only_to_the_same_plugin() {
         let playing = |path: &str, state: &str| {

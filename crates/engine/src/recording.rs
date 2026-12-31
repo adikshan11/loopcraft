@@ -807,6 +807,12 @@ impl Session {
         Ok(dir)
     }
 
+    /// Whether a take pinned by a confined request has no folder it may be kept in now (the project moved
+    /// or the grants no longer cover it). Its capture is then kept where it was recorded, not discarded.
+    pub fn take_folder_refused(&self) -> bool {
+        !self.record_roots.is_empty() && self.recordings_dir().is_err()
+    }
+
     /// Checks `path` for writing against every write-root set in force: each set pinned by a
     /// confined request that started a take, and the roots of the request running now. All must allow it.
     fn check_record_write(&self, path: &Path) -> Result<()> {
@@ -1169,6 +1175,23 @@ mod tests {
         assert_eq!(s.record_roots, vec![vec![inside.clone()]], "the earlier pin stays as it was");
         s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
         assert!(s.recordings_dir().is_ok(), "a recordings folder inside the pinned folder is allowed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A confined request that turns Record off keeps the folders its take was pinned to: the take still to be
+    /// committed is checked against them, not against no folder at all.
+    #[test]
+    fn a_confined_disarm_keeps_the_take_pins() {
+        let (mut s, dir) = session("disarm-keeps-pins");
+        let inside = dir.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
+        s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
+        s.pin_record_roots(std::slice::from_ref(&inside)).unwrap();
+        s.live.armed = true;
+        s.execute("transport.record", &json!({"on": false})).unwrap();
+        assert_eq!(s.record_roots, vec![vec![inside.clone()]], "the pin stays until the take is committed");
+        assert!(!s.take_folder_refused(), "the pinned folder still takes the recording");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

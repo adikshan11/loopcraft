@@ -644,6 +644,19 @@ impl Session {
     /// The project as the renderer may load it. A confined session loads no plugin file its read grants
     /// do not cover: a hosted plugin whose file is outside them is heard as not installed, so its file is
     /// never opened (the project itself keeps it, as it was saved).
+    /// A warning for each installed plugin of the open project that a confined session may not load: its file
+    /// is outside the read grants, so [`heard_project`] leaves it unloaded and the project keeps its entry.
+    fn unloaded_plugins(&self) -> Vec<String> {
+        let Some(roots) = &self.read_roots else { return Vec::new() };
+        self.project
+            .hosted()
+            .filter(|hosted| !hosted.path.is_empty() && roots.check(std::path::Path::new(&hosted.path), Access::Read).is_err())
+            .map(|hosted| format!("{}: its plugin file is outside the agent's read grants, so it is not loaded", hosted.name))
+            .collect()
+    }
+
+    /// The project the renderer hears: a confined session's copy with each plugin outside its read grants
+    /// unloaded, and the project itself otherwise.
     fn heard_project(&self) -> Arc<Project> {
         let Some(roots) = &self.read_roots else { return self.project.clone() };
         let outside = |plugin: &loopcraft_project::Plugin| {
@@ -681,6 +694,13 @@ impl Session {
         audioedit::check(self);
         // Audio takes are cut and placed at the real tempo: Record armed to capture audio plays at full speed.
         let half_speed = self.half_speed_active();
+        // Each plugin left unloaded for the grants is named in the result of the command that brought
+        // it in, once per warning: the result says why it sounds without it.
+        for warning in self.unloaded_plugins() {
+            if !self.unkept.contains(&warning) {
+                self.unkept.push(warning);
+            }
+        }
         let (project, bank, mode, metronome) = (self.heard_project(), self.bank.clone(), self.play_mode(), self.metronome);
         let (lead_in, count_bars, recording) = (self.lead_in(), self.record.precount_bars, self.live.armed);
         let start = if self.record.remember_start { self.live.start } else { 0.0 };
@@ -1116,10 +1136,15 @@ impl Session {
         // Record and playback as the command found them: a confined command that starts a take it
         // may not keep fails here, inside this command, so the rollback below undoes the whole of it.
         let recording_before = (self.record_audio, self.live.armed, self.with_renderer(|r| r.playing), self.song_mode);
+        // A command may save preferences before a confined refusal undoes it: they go back too.
+        let prefs_before = prefs::stored();
         let result = (cmd.run)(self, params).and_then(|value| self.confine_started_recording(recording_before).map(|()| value));
         if result.is_err() {
             // What it let go of comes back as it was.
             self.unkept.clear();
+            if prefs::revert(&prefs_before) {
+                self.apply_prefs(&prefs_before);
+            }
             // A script that failed may have let go of installed plugins, which load again: it put
             // the project back with the settings they had. The gesture's start holds older ones,
             // and a save that failed left the project it stored, which goes back too.
