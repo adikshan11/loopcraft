@@ -261,6 +261,7 @@ end marker ends the file's notes as it ends playback: a note held across it stop
 | A channel with notes | A track named after it, on a MIDI channel of its own (more than fifteen melodic channels share), with its level and pan (controllers 7 and 10) and a program of the General MIDI family nearest its instrument, so that the file comes back on the same synths |
 | Drum Synth, Drum Machine and Drum Pads channels | MIDI channel 10, each drum on its General MIDI percussion key |
 | Notes | Notes, with velocity and length |
+| Channel volume, pan, modulation and pitch automation | Song only: volume (CC 7), pan (CC 10), modulation (CC 1, for Wavetable LFO depth and String Ensemble vibrato depth) and pitch bend (with RPN 0 bend range when beyond ±2 semitones). Stepped curves keep their exact steps; continuous curves and LFOs are read every 6 ticks (or clip length ÷ 16,384, rounded down, on clips of 114,688 ticks or longer). Stops at the song's end marker. When several exported channels share a MIDI channel (such as drums on channel 10), differing controller or pitch curves are omitted and reported |
 | Tempo, and a tempo automation clip | The tempo map: the curve is read every 12 ticks where it bends, and changes under 0.05 BPM are left out |
 | Time signature | Exporting a pattern, the project's own. Exporting the song, the one it opens in (the arrangement's own opening signature where it has one, else the project's), then every signature change, each as a Time Signature event on its bar line |
 | Playlist markers | Markers (the song only). A signature change is written as a Time Signature event, not as a marker |
@@ -350,8 +351,8 @@ longer have any. A channel that has notes, or is layered under one that does, st
 - A MIDI export uses only the range (full song or pattern) and its own two choices; the audio
   options do not apply to it.
 - MIDI import and export were tested on files LoopCraft's tests build by hand and on its own
-  exports, not on files from other programs. A MIDI export writes no pitch bend or controller
-  curves: only each channel's volume and pan at the start.
+  exports, not on files from other programs. Other channel and effect automation curves are not
+  written to MIDI files.
 - Controllers belong to a MIDI channel. When importing by track, only selected tracks and
   controller-only tracks contribute controller changes and pitch bends. Every project channel
   playing that MIDI channel follows those changes. Settings at or before the MIDI channel's
