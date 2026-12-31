@@ -770,6 +770,7 @@ impl AtomicFs for Replacing<'_> {
 /// returns what `file.save` reports of that backup: its name (none for a first save), or why there
 /// is none. A backup that fails is a warning, never a failed save. Older backups go only once the
 /// file is written: a save that fails leaves the backups as they were.
+#[cfg(test)]
 pub(crate) fn write_project(path: &str, json: &[u8]) -> std::io::Result<Value> {
     write_project_as(path, json, true)
 }
