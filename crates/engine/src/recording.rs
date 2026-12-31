@@ -859,7 +859,8 @@ impl Session {
     /// Drops the roots pinned for recording once Record is off, so that a later desktop take is
     /// not checked against a confined command's roots.
     fn release_record_roots(&mut self) {
-        if !self.live.armed {
+        // Playback may still reach a record marker and arm the next take: its folders stay pinned while it runs.
+        if !self.live.armed && !self.with_renderer(|r| r.playing) {
             self.record_roots.clear();
         }
     }
@@ -1206,11 +1207,12 @@ mod tests {
         let inside = dir.join("inside");
         std::fs::create_dir_all(&inside).unwrap();
         s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
+        // Unconfined desktop playback first: the grants come after, as the bridge restores them for a request.
+        s.execute("transport.play", &json!({})).unwrap();
+        assert!(s.with_renderer(|r| r.playing), "playback runs");
         s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&inside)).unwrap());
         s.record_audio = true;
         s.set_take_open(true);
-        s.execute("transport.play", &json!({})).unwrap();
-        assert!(s.with_renderer(|r| r.playing), "playback runs");
         assert!(!s.live.armed, "Record is not armed by the request");
         assert!(s.record_roots.is_empty(), "nothing is pinned before the marker");
         s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();

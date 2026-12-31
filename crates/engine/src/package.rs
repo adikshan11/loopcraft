@@ -404,7 +404,8 @@ fn stems(project: &Project, o: &RenderOptions, path: &str) -> Vec<Part> {
     let file = |number: usize, name: &str| {
         // File names come from channel, insert and track names: keep only what every file system accepts.
         let name: String = name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' { c } else { '_' }).collect();
-        format!("{path}/{number:02} {}.{extension}", name.trim())
+        // Joined as a path, not with a slash: a Windows extended-length folder does not take one.
+        Path::new(path).join(format!("{number:02} {}.{extension}", name.trim())).to_string_lossy().into_owned()
     };
     if o.split == Split::Lanes {
         // An unmuted track with a clip that plays sound (not only automation) gets a file.

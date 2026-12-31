@@ -594,6 +594,14 @@ fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
         {
             return Err(Error::BadParam(format!("cannot overwrite {path}: its backup would copy a project outside the read folders")));
         }
+        // A confined save reads the backup index to rotate it: the backup folder must be readable too, when it exists.
+        if let Some(roots) = &s.read_roots
+            && let Some(backups) = crate::workspace::backup_folder()
+            && roots.check(&backups, craft_mcp::roots::Access::Read).is_err()
+            && backups.exists()
+        {
+            return Err(Error::BadParam(format!("cannot overwrite {path}: its backups are kept outside the read folders")));
+        }
         // A confined save records its backup in the list: a list that is a link cannot be recorded, so the save is
         // refused before the copy, rather than made without one.
         if (s.read_roots.is_some() || s.write_roots.is_some()) && crate::workspace::backup_list_is_link() {

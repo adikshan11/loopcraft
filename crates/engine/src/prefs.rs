@@ -46,9 +46,16 @@ pub const COMMANDS: &[Command] = &[
     )),
     // The projects worked on are no setting: the list of recent ones stays.
     cmd("options.reset", "Reset preferences to defaults", "", "", "", |s, _| {
+        // A confined reset keeps the scripts' bindings, and refuses a default that one of them holds.
+        let confined = s.read_roots.is_some();
+        let script_shortcuts = if confined { s.prefs().script_shortcuts } else { BTreeMap::new() };
+        let prefs = Prefs { recent_projects: recent_projects(), script_shortcuts, ..Prefs::default() };
+        if confined && Session::hidden_script_clash(&prefs) {
+            return Err(Error::BadParam("a default shortcut is a script's combination, outside the agent's file grants: reset is refused".into()));
+        }
         s.metronome_insert = None;
         s.monitor_insert = None;
-        commit(s, Prefs { recent_projects: recent_projects(), ..Prefs::default() })
+        commit(s, prefs)
     }),
     cmd(
         "options.shortcut",
@@ -61,8 +68,13 @@ pub const COMMANDS: &[Command] = &[
     ),
     cmd("options.resetShortcuts", "Reset keyboard shortcuts", "", "", "", |s, _| {
         // A confined session keeps the scripts' bindings: clearing them would rewrite the scripts folder's bindings.
-        let script_shortcuts = if s.read_roots.is_some() { s.prefs().script_shortcuts } else { BTreeMap::new() };
+        let confined = s.read_roots.is_some();
+        let script_shortcuts = if confined { s.prefs().script_shortcuts } else { BTreeMap::new() };
         let prefs = Prefs { shortcuts: BTreeMap::new(), script_shortcuts, ..s.prefs() };
+        // The defaults restored may be a combination a hidden script holds: the next load would drop that binding.
+        if confined && Session::hidden_script_clash(&prefs) {
+            return Err(Error::BadParam("a default shortcut is a script's combination, outside the agent's file grants: reset is refused".into()));
+        }
         commit(s, prefs)
     }),
     cmd(

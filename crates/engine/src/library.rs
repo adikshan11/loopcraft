@@ -393,8 +393,16 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
 /// Whether the folder `dir`, made absolute from `base` when it is relative, lexically holds one of the
 /// granted `roots` (or is one). No filesystem lookup: a folder that cannot hold a root is never resolved.
 fn lexically_holds_root(dir: &Path, base: &Path, roots: &[PathBuf]) -> bool {
-    let lexical = unverbatim(&if dir.is_absolute() { dir.to_path_buf() } else { base.join(dir) });
-    roots.iter().any(|root| unverbatim(root).starts_with(&lexical))
+    let lexical = fold(&if dir.is_absolute() { dir.to_path_buf() } else { base.join(dir) });
+    roots.iter().any(|root| fold(root).starts_with(&lexical))
+}
+
+/// The path as the lexical check compares it: without a Windows extended-length prefix, and on Windows in lower
+/// case, as the file system does not tell case apart. The check only picks folders to resolve, so a folder that
+/// the comparison lets through is resolved and then compared exactly.
+fn fold(path: &Path) -> PathBuf {
+    let path = unverbatim(path);
+    if cfg!(windows) { PathBuf::from(path.to_string_lossy().to_lowercase()) } else { path }
 }
 
 /// The path without a Windows extended-length prefix (`\\?\` or `\\?\UNC\`), so that a canonical root and an
@@ -603,5 +611,7 @@ mod tests {
         let roots = [PathBuf::from(r"C:\work\libs\kit")];
         assert!(lexically_holds_root(Path::new(r"\\?\C:\work\libs"), base, &roots), "verbatim folder, ordinary root");
         assert!(!lexically_holds_root(Path::new(r"\\?\C:\work\other"), base, &roots), "verbatim, holds none");
+        let roots = [PathBuf::from(r"C:\Work\Libs\Kit")];
+        assert!(lexically_holds_root(Path::new(r"c:\work\libs"), base, &roots), "another case holds the root");
     }
 }

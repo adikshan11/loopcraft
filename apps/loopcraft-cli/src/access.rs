@@ -78,6 +78,11 @@ fn check_write_with_ext(roots: &Roots, raw: &str, added_ext: Option<&str>) -> Re
     // The path that is forwarded is the one an engine command writes: the folder check runs on it too, since
     // the extended form can resolve to a folder through a link.
     refuse_write_folder(roots, &resolved)?;
+    // The engine appends the extension to a name that has none. A name that still has none once its link is
+    // followed would get one that was never checked, so it is refused rather than written.
+    if Path::new(&resolved).extension().is_none() {
+        return Err(format!("{resolved} resolves to a name with no extension, which the engine would extend without a check"));
+    }
     Ok(resolved)
 }
 
@@ -787,6 +792,7 @@ mod tests {
     /// from `format`, or from the extension the path has). So the name checked is the name written. A name that is
     /// itself a link to the write folder is refused for each format, as a write folder is not a file to write.
     #[test]
+    #[cfg(unix)]
     fn a_file_export_name_linked_to_the_write_folder_is_refused_for_each_format() {
         let (dir, _read, write, _other, roots) = temp_roots("final-folder-link");
         for (name, format) in [("out.wav", "wav"), ("out.mid", "midi"), ("out.flac", "flac"), ("out.mp3", "mp3"), ("out.ogg", "ogg")] {

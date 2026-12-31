@@ -366,11 +366,12 @@ fn bundle_links_readable(roots: &Roots, dir: &std::path::Path) -> bool {
             };
             let path = entry.path();
             let Ok(meta) = std::fs::symlink_metadata(&path) else { return false };
-            if meta.file_type().is_symlink() {
-                if roots.check(&path, Access::Read).is_err() {
-                    return false;
-                }
-            } else if meta.is_dir() && !walk(roots, &path, depth + 1, budget) {
+            let link = meta.file_type().is_symlink();
+            if link && roots.check(&path, Access::Read).is_err() {
+                return false;
+            }
+            // A folder is walked whether it is one or a link to one: a link inside the folder it leads to may lead out.
+            if (meta.is_dir() || (link && path.is_dir())) && !walk(roots, &path, depth + 1, budget) {
                 return false;
             }
         }
@@ -1210,7 +1211,6 @@ impl Session {
         let recording_before = (self.record_audio, self.live.armed, self.with_renderer(|r| r.playing), self.song_mode);
         let markers_before = self.record_markers();
         // The playhead goes back too: a mode switch moves it to the start, which a refused take must not keep.
-        // (The renderer's own position too: playback moves it while the command runs.)
         let playhead_before = (self.live.start, self.with_renderer(|r| r.pos_ticks()));
         // A command may save preferences before a confined refusal undoes it: they go back too.
         let prefs_before = prefs::stored();
@@ -1236,8 +1236,17 @@ impl Session {
             (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (unstored, selected, armed);
             self.pattern_ids = pattern_ids;
             let (start, tick) = playhead_before;
+            let start_moved = self.live.start != start;
             self.live.start = start;
-            self.with_renderer(|r| r.jump(tick));
+            // Playback that was running keeps its place, unless the command moved the start. A stopped transport
+            // only moves when the command ran it, so its position is put back; a moved one is never jumped to
+            // when nothing moved it.
+            if start_moved || !recording_before.2 {
+                let now = self.with_renderer(|r| r.pos_ticks());
+                if now != tick {
+                    self.with_renderer(|r| r.jump(tick));
+                }
+            }
             // The renderer heard the refused command's project and transport before it was put back: it hears the restored one.
             self.sync();
             return result;
@@ -1385,9 +1394,10 @@ impl Session {
         reply
     }
 
-    /// How many record markers the song has: a command that adds one during playback starts a take when the song passes it.
-    fn record_markers(&self) -> usize {
-        self.project.markers.iter().filter(|marker| marker.kind == MarkerKind::Record).count()
+    /// The record markers the song has, as they stand: a command that adds one, or moves one, during playback starts
+    /// a take when the song passes it.
+    fn record_markers(&self) -> Vec<loopcraft_project::Marker> {
+        self.project.markers.iter().filter(|marker| marker.kind == MarkerKind::Record).cloned().collect()
     }
 
     /// After a command in a confined session (read or write roots set): when it started a take (it
@@ -1397,7 +1407,7 @@ impl Session {
     /// `before`, and playback the command started is stopped.
     /// `before` is audio recording, Record and playback as they were when the command began.
     /// Clears the pins once no take can start: Record is off, nothing plays and the desktop has no take open.
-    fn confine_started_recording(&mut self, before: (bool, bool, bool, bool), markers_before: usize) -> Result<()> {
+    fn confine_started_recording(&mut self, before: (bool, bool, bool, bool), markers_before: Vec<loopcraft_project::Marker>) -> Result<()> {
         let (audio_before, armed_before, playing_before, song_before) = before;
         let recording = self.record_audio && self.live.armed;
         let playing = self.with_renderer(|r| r.playing);
@@ -1411,7 +1421,7 @@ impl Session {
         let audio_switched_on = !audio_before && self.record_audio && playing;
         // A record marker this command added, during playback with audio recording on, arms Record when the
         // song passes it (the desktop arms it, with the bridge's roots already restored): its folders are pinned now.
-        let marker_added = self.record_markers() > markers_before && self.record_audio && playing && !armed_before;
+        let marker_added = self.record_markers() != markers_before && self.record_audio && playing && !armed_before;
         let started = started_playback || audio_switched_on || marker_added || (recording && !(audio_before && armed_before));
         // Pins last while Record is armed or playback runs (a marker may arm it). Once both have stopped, a
         // take that never came holds nothing, so a later request is not checked against this one's folders.
@@ -1513,6 +1523,14 @@ mod bundle_link_tests {
         std::fs::remove_file(&inside).unwrap();
         std::os::unix::fs::symlink(&outside, &inside).unwrap();
         assert!(unreadable_path(&roots(), &bundle.to_string_lossy()), "a link to the library outside the grants is refused");
+        // A folder inside the bundle that links to a folder inside the grants is walked: a link in that folder to
+        // outside the grants is refused too.
+        std::fs::remove_file(&inside).unwrap();
+        let shared = grant.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::os::unix::fs::symlink(&outside, shared.join("kit.so")).unwrap();
+        std::os::unix::fs::symlink(&shared, bundle.join("Contents").join("MacOS")).unwrap();
+        assert!(unreadable_path(&roots(), &bundle.to_string_lossy()), "a nested link under a linked folder is refused");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
