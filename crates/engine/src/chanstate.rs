@@ -142,6 +142,12 @@ mod tests {
         assert_ne!(settled, "knobs.clap", "the settled path is not the relative one");
         let hosted = s.project.channels[s.channel].plugin.hosted.clone();
         assert_eq!(hosted.as_ref().map(|h| h.path.as_str()), Some(settled.as_str()), "the plugin is settled onto the project folder");
+        for _ in 0..500 {
+            if crate::test_plugins::loaded().contains(&settled) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(
             crate::test_plugins::loaded().contains(&settled),
             "the renderer loaded the settled path, not the state's folder: {:?}",

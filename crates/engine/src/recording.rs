@@ -1908,7 +1908,9 @@ mod tests {
         s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
         s.execute("transport.seek", &json!({"tick": 200})).unwrap();
         s.write_roots = None;
-        assert!(play_past_record(&mut s), "the record marker arms");
+        assert!(play_past_record(&mut s), "the song passes the record marker");
+        // The desktop takes the record flag and arms from it (ui-egui `update`).
+        s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).unwrap();
         assert!(s.record_roots.is_empty(), "no audio is recorded, so nothing is pinned");
         assert_eq!(s.marker_grants, Some(vec![inside.canonicalize().unwrap()]), "the arm keeps the folders it was given");
         s.execute("options.recordAudio", &json!({"on": true})).unwrap();
@@ -1917,8 +1919,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A desktop seek queues a jump to the next jump marker. A confined seek that lands past a stop marker replaces that
-    /// queued target, and the playback that will take the jump keeps the folders it was given.
+    /// With jumps quantised to bars, a desktop seek during song playback queues a jump to the next bar line. A confined seek
+    /// that lands past a stop marker replaces that queued target, and the playback that takes the jump keeps its folders.
     #[test]
     fn a_confined_seek_past_a_stop_redirects_a_queued_jump_and_keeps_its_folders() {
         let (mut s, dir) = session("jump-redirect");
@@ -1926,16 +1928,19 @@ mod tests {
         std::fs::create_dir_all(&inside).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
+        s.execute("playlist.quantizeJumps", &json!({"value": "bar"})).unwrap();
         s.execute("marker.add", &json!({"kind": "stop", "tick": 480})).unwrap();
-        s.execute("marker.add", &json!({"kind": "jump", "tick": 960})).unwrap();
         s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
+        s.execute("transport.seek", &json!({"tick": 100})).unwrap();
         s.execute("transport.play", &json!({})).unwrap();
         s.execute("transport.seek", &json!({"tick": 0})).unwrap();
-        assert_eq!(s.with_renderer(|r| r.jump_target()).map(|j| j.1), Some(0.0), "the desktop seek queues a jump to tick 0");
+        let queued = s.with_renderer(|r| r.jump_target());
+        assert!(queued.is_some_and(|(line, _)| line > 100.0), "the desktop seek queues a jump to the next bar line: {queued:?}");
+        assert_eq!(queued.map(|j| j.1), Some(0.0), "the queued jump lands on tick 0");
         assert_eq!(s.playback_grants, None, "an unconfined seek during playback keeps no folders");
         s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
         s.execute("transport.seek", &json!({"tick": 600})).unwrap();
-        assert_eq!(s.with_renderer(|r| r.jump_target()).map(|j| j.1), Some(600.0), "the confined seek replaces the queued target");
+        assert_eq!(s.with_renderer(|r| r.jump_target()).map(|j| j.1), Some(600.0), "the confined seek past the stop replaces the queued target");
         assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the redirect changed what playback reaches, so its folders are kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
