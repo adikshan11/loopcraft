@@ -1363,6 +1363,13 @@ impl Session {
             if id != "script.run" {
                 self.dirty = dirty;
             }
+            // A replacement that was refused cleared the recovery copy (`replace_project`). The project is back: unsaved
+            // work it holds is written again, so a crash before the next autosave still offers it.
+            if replaced {
+                self.autosaved = None;
+                self.copy = None;
+                let _ = self.autosave();
+            }
             let (start, tick) = playhead_before;
             let start_moved = self.live.start != start;
             self.live.start = start;
