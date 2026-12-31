@@ -783,14 +783,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The final destination of a file export is checked after its extension is added: a name that becomes a link
-    /// to the write folder itself, once `.wav` is added, is refused as a write folder, not written as a file.
+    /// A file export writes the path it is given: the engine adds no extension to a single file (the format comes
+    /// from `format`, or from the extension the path has). So the name checked is the name written. A name that is
+    /// itself a link to the write folder is refused for each format, as a write folder is not a file to write.
     #[test]
-    fn a_name_linked_to_the_write_folder_after_its_extension_is_refused() {
+    fn a_file_export_name_linked_to_the_write_folder_is_refused_for_each_format() {
         let (dir, _read, write, _other, roots) = temp_roots("final-folder-link");
-        std::os::unix::fs::symlink(&write, write.join("out.wav")).unwrap();
-        let raw = write.join("out").to_string_lossy().to_string();
-        assert!(check(&roots, "file.export", &json!({"path": raw, "format": "wav"})).is_err(), "a link to the write folder is not a file");
+        for (name, format) in [("out.wav", "wav"), ("out.mid", "midi"), ("out.flac", "flac"), ("out.mp3", "mp3"), ("out.ogg", "ogg")] {
+            let link = write.join(name);
+            std::os::unix::fs::symlink(&write, &link).unwrap();
+            let raw = link.to_string_lossy().to_string();
+            assert!(check(&roots, "file.export", &json!({"path": raw, "format": format})).is_err(), "{name} as {format}");
+            std::fs::remove_file(&link).unwrap();
+        }
+        // The same stem with no link is a file name in the write folder, written as given.
+        assert!(check(&roots, "file.export", &json!({"path": write.join("out").to_string_lossy(), "format": "wav"})).is_ok());
         assert!(write.is_dir(), "the write folder is kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
