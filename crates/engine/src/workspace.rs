@@ -213,6 +213,12 @@ pub fn backup_folder() -> Option<PathBuf> {
     prefs::with(|p| Some(&p.workspace.backup_folder).filter(|f| !f.is_empty()).map(PathBuf::from)).or_else(|| Some(data_folder()?.join("backups")))
 }
 
+/// Whether the list of backups in the backup folder is a link, which LoopCraft does not follow: a save
+/// that keeps a copy cannot record it, so a confined save over a project is refused rather than made without.
+pub fn backup_list_is_link() -> bool {
+    backup_folder().is_some_and(|dir| refuse_linked(&dir.join(MADE)).is_err())
+}
+
 /// Whether a save keeps a copy of the project it replaces: none does when `backups_keep` is 0.
 pub fn keeps_backups() -> bool {
     prefs::with(|p| p.workspace.backups_keep) > 0
@@ -1882,6 +1888,32 @@ mod linked_list_tests {
         assert!(list_made(&dir, &[]).is_err(), "write");
         assert!(change_made(&dir, true, |_| Ok(())).is_err(), "a new list does not replace a link either");
         assert_eq!(std::fs::read(&target).unwrap(), b"[]");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A confined save over a project is refused before anything is copied when the backup list is a link: the
+    /// project keeps what it had, and the link's target is not changed.
+    #[test]
+    fn a_confined_save_is_refused_when_the_backup_list_is_a_link() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-save-linked-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let allowed = dir.join("allowed");
+        std::fs::create_dir_all(&allowed).unwrap();
+        crate::scope::isolate();
+        crate::autosave::set_data_dir(dir.join("data"));
+        let backups = backup_folder().unwrap();
+        std::fs::create_dir_all(&backups).unwrap();
+        let target = dir.join("elsewhere.json");
+        std::fs::write(&target, b"[]").unwrap();
+        std::os::unix::fs::symlink(&target, backups.join(MADE)).unwrap();
+        let path = allowed.join("song.loopproj");
+        std::fs::write(&path, b"original").unwrap();
+        // The backup folder is inside the write folders, so only the link stops the save.
+        let roots = || craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+        let mut s = Session::default().with_read_roots(roots()).with_write_roots(roots());
+        assert!(s.execute("file.save", &serde_json::json!({"path": path.to_string_lossy()})).is_err(), "refused");
+        assert_eq!(std::fs::read(&path).unwrap(), b"original", "the project keeps what it had");
+        assert_eq!(std::fs::read(&target).unwrap(), b"[]", "the link's target is not changed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

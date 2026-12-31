@@ -67,20 +67,26 @@ fn check_path_str(roots: &Roots, raw: &str, access: Access) -> Result<String, St
 /// checks that form with `added_ext` appended.
 fn check_write_with_ext(roots: &Roots, raw: &str, added_ext: Option<&str>) -> Result<String, String> {
     let resolved = check_path_str(roots, raw, Access::Write)?;
-    // A write folder is not a file to write: a staged copy of a write beside it would be outside the grant.
-    if roots.write().iter().any(|root| root.as_path() == Path::new(&resolved)) {
-        return Err(format!("{resolved} is a write folder itself, not a file to write"));
-    }
+    refuse_write_folder(roots, &resolved)?;
     let Some(ext) = added_ext else {
         return Ok(resolved);
     };
     // Headless mode writes to the raw path with the extension appended, so check that path too.
     let resolved = if Path::new(raw).extension().is_none() { check_path_str(roots, &format!("{raw}.{ext}"), Access::Write)? } else { resolved };
     // The bridge forwards the resolved path; if a link dropped the extension, check that form too.
-    if Path::new(&resolved).extension().is_none() {
-        return check_path_str(roots, &format!("{resolved}.{ext}"), Access::Write);
-    }
+    let resolved = if Path::new(&resolved).extension().is_none() { check_path_str(roots, &format!("{resolved}.{ext}"), Access::Write)? } else { resolved };
+    // The path that is forwarded is the one an engine command writes: the folder check runs on it too, since
+    // the extended form can resolve to a folder through a link.
+    refuse_write_folder(roots, &resolved)?;
     Ok(resolved)
+}
+
+/// Refuses a write folder itself as a file to write: a staged copy of a write beside it would be outside the grant.
+fn refuse_write_folder(roots: &Roots, resolved: &str) -> Result<(), String> {
+    if roots.write().iter().any(|root| root.as_path() == Path::new(resolved)) {
+        return Err(format!("{resolved} is a write folder itself, not a file to write"));
+    }
+    Ok(())
 }
 
 /// Whether the command's `path` is a folder it writes into: an export whose effective split is not `single`
@@ -113,8 +119,18 @@ fn writes_into_folder(id: &str, params: &Value) -> bool {
 /// file behind it would overwrite that file, and its extension would choose the format. Any other
 /// path is checked as [`check_write_with_ext`] checks it.
 fn check_export_path(roots: &Roots, raw: &str, added_ext: Option<&str>) -> Result<String, String> {
+    // A write folder itself is not a file to write: its own answer comes before its parent is looked at.
+    if check_path_str(roots, raw, Access::Write).is_ok_and(|resolved| roots.write().iter().any(|root| root.as_path() == Path::new(&resolved))) {
+        return check_write_with_ext(roots, raw, added_ext);
+    }
     let path = Path::new(raw);
-    let (Some(folder), Some(name)) = (path.parent().filter(|f| !f.as_os_str().is_empty()), path.file_name()) else {
+    // A bare file name is in the working directory, as the export writes it there.
+    let folder = match path.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        Some(_) if path.file_name().is_some() => Path::new("."),
+        _ => return check_write_with_ext(roots, raw, added_ext),
+    };
+    let Some(name) = path.file_name() else {
         return check_write_with_ext(roots, raw, added_ext);
     };
     // The folder is checked before the name is looked at: nothing outside the grants is probed.
@@ -209,11 +225,7 @@ pub(crate) fn check_and_normalize(roots: &Roots, id: &str, params: &Value) -> Re
             None | Some(Value::Null) => false,
             Some(Value::Bool(flag)) => *flag,
             Some(Value::Number(n)) => n.as_f64() != Some(0.0),
-            Some(Value::String(text)) => match text.as_str() {
-                "1" => true,
-                "0" => false,
-                other => other.parse().unwrap_or(true),
-            },
+            Some(Value::String(text)) => text.parse().unwrap_or(true),
             Some(_) => true,
         };
         let name = match params.get("template") {
@@ -729,7 +741,7 @@ mod tests {
         assert!(check(&roots, "file.newFromTemplate", &json!({"template": "empty"})).is_ok());
         assert!(check(&roots, "file.newFromTemplate", &json!({"template": "synth-sketch"})).is_ok(), "a starter that does not record is built in");
         assert!(check(&roots, "file.newFromTemplate", &json!({"own": 0, "template": "basic"})).is_ok(), "own 0 is false, as the engine reads it");
-        assert!(check(&roots, "file.newFromTemplate", &json!({"own": "0", "template": "basic"})).is_ok(), "own \"0\" is false too");
+        assert!(check(&roots, "file.newFromTemplate", &json!({"own": "0", "template": "basic"})).is_err(), "own \"0\" is no flag the docs name: refused");
         assert!(check(&roots, "file.newFromTemplate", &json!({"own": true, "template": "basic"})).is_err());
         // The same choice spelled as the engine reads it (1, "true"), and a template that is not a name.
         assert!(check(&roots, "file.newFromTemplate", &json!({"own": 1, "template": "basic"})).is_err());
@@ -768,6 +780,18 @@ mod tests {
             assert!(check_and_normalize(&roots, id, &json!({"path": link.to_string_lossy()})).is_err(), "{id}");
         }
         assert_eq!(std::fs::read(&target).unwrap(), b"kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The final destination of a file export is checked after its extension is added: a name that becomes a link
+    /// to the write folder itself, once `.wav` is added, is refused as a write folder, not written as a file.
+    #[test]
+    fn a_name_linked_to_the_write_folder_after_its_extension_is_refused() {
+        let (dir, _read, write, _other, roots) = temp_roots("final-folder-link");
+        std::os::unix::fs::symlink(&write, write.join("out.wav")).unwrap();
+        let raw = write.join("out").to_string_lossy().to_string();
+        assert!(check(&roots, "file.export", &json!({"path": raw, "format": "wav"})).is_err(), "a link to the write folder is not a file");
+        assert!(write.is_dir(), "the write folder is kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

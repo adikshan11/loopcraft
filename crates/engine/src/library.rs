@@ -393,8 +393,24 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
 /// Whether the folder `dir`, made absolute from `base` when it is relative, lexically holds one of the
 /// granted `roots` (or is one). No filesystem lookup: a folder that cannot hold a root is never resolved.
 fn lexically_holds_root(dir: &Path, base: &Path, roots: &[PathBuf]) -> bool {
-    let lexical = if dir.is_absolute() { dir.to_path_buf() } else { base.join(dir) };
-    roots.iter().any(|root| root.starts_with(&lexical))
+    let lexical = unverbatim(&if dir.is_absolute() { dir.to_path_buf() } else { base.join(dir) });
+    roots.iter().any(|root| unverbatim(root).starts_with(&lexical))
+}
+
+/// The path without a Windows extended-length prefix (`\\?\` or `\\?\UNC\`), so that a canonical root and an
+/// ordinary spelling of the same folder compare equal. Other paths are returned as they are.
+fn unverbatim(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
 }
 
 #[cfg(test)]
@@ -574,5 +590,18 @@ mod tests {
         assert!(lexically_holds_root(Path::new("/work/project/libs"), base, &roots), "absolute, holds the root");
         assert!(!lexically_holds_root(Path::new("elsewhere"), base, &roots), "relative, holds none");
         assert!(!lexically_holds_root(Path::new("/work/project/libs/other"), base, &roots), "absolute, holds none");
+    }
+
+    /// A Windows extended-length prefix on the root or on the folder is ignored in the lexical check, so a folder
+    /// spelled ordinarily holds a canonical root and the other way round.
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_prefix_is_ignored_in_the_lexical_check() {
+        let base = Path::new(r"C:\work");
+        let roots = [PathBuf::from(r"\\?\C:\work\libs\kit")];
+        assert!(lexically_holds_root(Path::new(r"C:\work\libs"), base, &roots), "ordinary folder, verbatim root");
+        let roots = [PathBuf::from(r"C:\work\libs\kit")];
+        assert!(lexically_holds_root(Path::new(r"\\?\C:\work\libs"), base, &roots), "verbatim folder, ordinary root");
+        assert!(!lexically_holds_root(Path::new(r"\\?\C:\work\other"), base, &roots), "verbatim, holds none");
     }
 }

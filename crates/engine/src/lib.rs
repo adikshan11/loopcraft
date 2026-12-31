@@ -11,7 +11,7 @@ use craft_mcp::roots::{Access, Roots};
 use loopcraft_audio::{PlayMode, Renderer, SampleBank};
 pub use loopcraft_audio::{SPECTRUM_BINS, Snapshot};
 use loopcraft_dsp::{AudioBuffer, SoundFont};
-use loopcraft_project::{Plugin, PluginKind, Project};
+use loopcraft_project::{MarkerKind, Plugin, PluginKind, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -334,7 +334,50 @@ impl Held {
 /// A command's answer with `warnings` added to those it gave (an answer of nothing becomes one of them).
 /// Whether `plugin` is an installed plugin whose file `roots` do not cover: no renderer may load it.
 fn unreadable_plugin(roots: &Roots, plugin: &loopcraft_project::Plugin) -> bool {
-    plugin.hosted.as_ref().is_some_and(|hosted| !hosted.path.is_empty() && roots.check(std::path::Path::new(&hosted.path), Access::Read).is_err())
+    plugin.hosted.as_ref().is_some_and(|hosted| !hosted.path.is_empty() && unreadable_path(roots, &hosted.path))
+}
+
+/// Whether a hosted plugin's file, or the bundle at it, may not be loaded under the read grants. A bundle is loaded
+/// from the library inside it, so every link inside it must also resolve within the grants: a link in the bundle
+/// that leads outside them is refused, as the file it names would be loaded.
+fn unreadable_path(roots: &Roots, path: &str) -> bool {
+    let path = std::path::Path::new(path);
+    roots.check(path, Access::Read).is_err() || (path.is_dir() && !bundle_links_readable(roots, path))
+}
+
+/// Most entries looked at in one bundle, and the deepest folder looked into: a bigger or deeper bundle is refused.
+const MAX_BUNDLE_ENTRIES: usize = 20_000;
+const MAX_BUNDLE_DEPTH: usize = 12;
+
+/// Whether every link in the bundle folder `dir` resolves within the read grants. Fails closed: an unreadable
+/// entry, a folder too deep, or a bundle with too many entries is not readable.
+fn bundle_links_readable(roots: &Roots, dir: &std::path::Path) -> bool {
+    /// Checks the links in `dir` and in the folders under it, spending `budget` on each entry.
+    fn walk(roots: &Roots, dir: &std::path::Path, depth: usize, budget: &mut usize) -> bool {
+        if depth > MAX_BUNDLE_DEPTH {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return false };
+        for entry in entries {
+            let Ok(entry) = entry else { return false };
+            *budget = match budget.checked_sub(1) {
+                Some(left) => left,
+                None => return false,
+            };
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { return false };
+            if meta.file_type().is_symlink() {
+                if roots.check(&path, Access::Read).is_err() {
+                    return false;
+                }
+            } else if meta.is_dir() && !walk(roots, &path, depth + 1, budget) {
+                return false;
+            }
+        }
+        true
+    }
+    let mut budget = MAX_BUNDLE_ENTRIES;
+    walk(roots, dir, 0, &mut budget)
 }
 
 fn with_warnings(value: Value, warnings: Vec<String>) -> Value {
@@ -658,7 +701,7 @@ impl Session {
         self.project
             .hosted()
             .filter(|hosted| !hosted.path.is_empty() && !hosts.plays(hosted))
-            .filter(|hosted| roots.check(std::path::Path::new(&hosted.path), Access::Read).is_err())
+            .filter(|hosted| unreadable_path(roots, &hosted.path))
             .map(|hosted| format!("{}: its plugin file is outside the agent's read grants, so it is not loaded", hosted.name))
             .collect()
     }
@@ -1165,15 +1208,17 @@ impl Session {
         // Record and playback as the command found them: a confined command that starts a take it
         // may not keep fails here, inside this command, so the rollback below undoes the whole of it.
         let recording_before = (self.record_audio, self.live.armed, self.with_renderer(|r| r.playing), self.song_mode);
+        let markers_before = self.record_markers();
         // The playhead goes back too: a mode switch moves it to the start, which a refused take must not keep.
-        let playhead_before = self.live.start;
+        // (The renderer's own position too: playback moves it while the command runs.)
+        let playhead_before = (self.live.start, self.with_renderer(|r| r.pos_ticks()));
         // A command may save preferences before a confined refusal undoes it: they go back too.
         let prefs_before = prefs::stored();
         let ran = (cmd.run)(self, params);
         // Only a take the grants refuse after the command ran undoes the preferences it saved: a command
         // that failed by itself keeps what it stored (`file.recent` removes a missing project and says so).
         let undo_prefs = ran.is_ok();
-        let result = ran.and_then(|value| self.confine_started_recording(recording_before).map(|()| value));
+        let result = ran.and_then(|value| self.confine_started_recording(recording_before, markers_before).map(|()| value));
         if result.is_err() {
             // What it let go of comes back as it was.
             self.unkept.clear();
@@ -1190,10 +1235,9 @@ impl Session {
             // command made or moved before it failed. A save that failed stored nothing either.
             (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (unstored, selected, armed);
             self.pattern_ids = pattern_ids;
-            if self.live.start != playhead_before {
-                self.live.start = playhead_before;
-                self.with_renderer(|r| r.jump(playhead_before));
-            }
+            let (start, tick) = playhead_before;
+            self.live.start = start;
+            self.with_renderer(|r| r.jump(tick));
             // The renderer heard the refused command's project and transport before it was put back: it hears the restored one.
             self.sync();
             return result;
@@ -1347,7 +1391,14 @@ impl Session {
     /// without write folders, undoes the command: audio recording, Record and playback go back to
     /// `before`, and playback the command started is stopped.
     /// `before` is audio recording, Record and playback as they were when the command began.
-    fn confine_started_recording(&mut self, before: (bool, bool, bool, bool)) -> Result<()> {
+    /// How many record markers the song has: a command that adds one during playback starts a take when the song passes it.
+    fn record_markers(&self) -> usize {
+        self.project.markers.iter().filter(|marker| marker.kind == MarkerKind::Record).count()
+    }
+
+    /// Pins the write folders of a take this command starts (see [`Session::run`]), and clears the pins once no
+    /// take can start: Record is off, nothing plays and the desktop has no take open. A refused pin undoes the start.
+    fn confine_started_recording(&mut self, before: (bool, bool, bool, bool), markers_before: usize) -> Result<()> {
         let (audio_before, armed_before, playing_before, song_before) = before;
         let recording = self.record_audio && self.live.armed;
         let playing = self.with_renderer(|r| r.playing);
@@ -1359,7 +1410,10 @@ impl Session {
         // Audio recording switched on by `options.set` during playback that is already running: a record
         // marker may arm Record in it, so the folders are pinned now as well.
         let audio_switched_on = !audio_before && self.record_audio && playing;
-        let started = started_playback || audio_switched_on || (recording && !(audio_before && armed_before));
+        // A record marker this command added, during playback with audio recording on, arms Record when the
+        // song passes it (the desktop arms it, with the bridge's roots already restored): its folders are pinned now.
+        let marker_added = self.record_markers() > markers_before && self.record_audio && playing && !armed_before;
+        let started = started_playback || audio_switched_on || marker_added || (recording && !(audio_before && armed_before));
         // Pins last while Record is armed or playback runs (a marker may arm it). Once both have stopped, a
         // take that never came holds nothing, so a later request is not checked against this one's folders.
         if !self.live.armed && !playing && !self.take_open {
@@ -1437,3 +1491,29 @@ mod tests_extras;
 mod tests_jobs;
 #[cfg(test)]
 mod tests_realtime;
+
+#[cfg(all(test, unix))]
+mod bundle_link_tests {
+    use super::*;
+
+    /// A bundle whose library is a link to a file outside the read grants is not readable under them, while the
+    /// same bundle with its library inside the grants is.
+    #[test]
+    fn a_bundle_link_outside_the_grants_is_refused() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-bundle-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let grant = dir.join("grant");
+        let bundle = grant.join("Kit.vst3");
+        let outside = dir.join("outside.so");
+        std::fs::create_dir_all(bundle.join("Contents")).unwrap();
+        std::fs::write(&outside, b"library").unwrap();
+        let roots = || craft_mcp::roots::Roots::required(std::slice::from_ref(&grant), std::slice::from_ref(&grant)).unwrap();
+        let inside = bundle.join("Contents").join("kit.so");
+        std::fs::write(&inside, b"library").unwrap();
+        assert!(!unreadable_path(&roots(), &bundle.to_string_lossy()), "a bundle with its own library is readable");
+        std::fs::remove_file(&inside).unwrap();
+        std::os::unix::fs::symlink(&outside, &inside).unwrap();
+        assert!(unreadable_path(&roots(), &bundle.to_string_lossy()), "a link to the library outside the grants is refused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -399,11 +399,7 @@ pub(crate) fn as_flag(value: &Value) -> Option<bool> {
             Some(0.0) => Some(false),
             _ => None,
         },
-        Value::String(s) => match s.as_str() {
-            "1" => Some(true),
-            "0" => Some(false),
-            other => other.parse().ok(),
-        },
+        Value::String(s) => s.parse().ok(),
         _ => None,
     }
 }
@@ -597,6 +593,11 @@ fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
             && roots.check(std::path::Path::new(&path), craft_mcp::roots::Access::Read).is_err()
         {
             return Err(Error::BadParam(format!("cannot overwrite {path}: its backup would copy a project outside the read folders")));
+        }
+        // A confined save records its backup in the list: a list that is a link cannot be recorded, so the save is
+        // refused before the copy, rather than made without one.
+        if (s.read_roots.is_some() || s.write_roots.is_some()) && crate::workspace::backup_list_is_link() {
+            return Err(Error::BadParam(format!("cannot overwrite {path}: the list of its backups is a link, which LoopCraft does not follow")));
         }
         if let Some(roots) = &s.write_roots
             && let Some(backups) = crate::workspace::backup_folder()

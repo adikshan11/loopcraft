@@ -1189,9 +1189,34 @@ mod tests {
         s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
         s.pin_record_roots(std::slice::from_ref(&inside)).unwrap();
         s.live.armed = true;
+        // The take is open in the desktop: its capture is still to be committed.
+        s.set_take_open(true);
         s.execute("transport.record", &json!({"on": false})).unwrap();
         assert_eq!(s.record_roots, vec![vec![inside.clone()]], "the pin stays until the take is committed");
         assert!(!s.take_folder_refused(), "the pinned folder still takes the recording");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A record marker added during confined playback with audio recording on arms Record when the song passes it,
+    /// so the folders of the write grants are pinned at once, as they are when Record is armed by a request. The
+    /// take is open in the desktop, as it is for a marker the song passes during a take.
+    #[test]
+    fn a_record_marker_added_during_playback_pins_its_folders() {
+        let (mut s, dir) = session("marker-during-playback");
+        let inside = dir.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
+        s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&inside)).unwrap());
+        s.record_audio = true;
+        s.set_take_open(true);
+        s.execute("transport.play", &json!({})).unwrap();
+        assert!(s.with_renderer(|r| r.playing), "playback runs");
+        assert!(!s.live.armed, "Record is not armed by the request");
+        assert!(s.record_roots.is_empty(), "nothing is pinned before the marker");
+        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
+        assert_eq!(s.record_roots, vec![vec![inside.clone()]], "the marker's take is pinned to the write folders");
+        s.execute("transport.stop", &json!({})).unwrap();
+        s.set_take_open(false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1284,6 +1309,7 @@ mod tests {
         assert!(s.execute("tools.recordAudio", &json!({})).is_err(), "a take outside the write folders is refused");
         assert!(!s.record_audio && !s.live.armed, "audio recording and Record are as they were");
         assert_eq!(s.live.start, 480.0, "the playhead is where it was");
+        assert_eq!(s.with_renderer(|r| r.pos_ticks()), 480.0, "the renderer's position is where it was too");
         assert_eq!(s.song_mode, song, "the song mode is as it was: one-click recording switches it to Song");
         assert_eq!((s.pattern, s.channel, s.insert), selected, "the selection is as it was");
         assert_eq!(s.history(), history, "the undo history is as it was");

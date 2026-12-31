@@ -60,7 +60,9 @@ pub const COMMANDS: &[Command] = &[
         shortcut,
     ),
     cmd("options.resetShortcuts", "Reset keyboard shortcuts", "", "", "", |s, _| {
-        let prefs = Prefs { shortcuts: BTreeMap::new(), script_shortcuts: BTreeMap::new(), ..s.prefs() };
+        // A confined session keeps the scripts' bindings: clearing them would rewrite the scripts folder's bindings.
+        let script_shortcuts = if s.read_roots.is_some() { s.prefs().script_shortcuts } else { BTreeMap::new() };
+        let prefs = Prefs { shortcuts: BTreeMap::new(), script_shortcuts, ..s.prefs() };
         commit(s, prefs)
     }),
     cmd(
@@ -1051,6 +1053,10 @@ pub(crate) fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let mut prefs = s.clamp_prefs(serde_json::from_value::<Prefs>(merged).map_err(|e| Error::BadParam(e.to_string()))?);
     if let Some(scripts) = stored_scripts {
         prefs.script_shortcuts = scripts;
+        // A command shortcut that a hidden script holds would make the next load drop that script's binding.
+        if hidden_script_clash(&prefs) {
+            return Err(Error::BadParam("that combination is a script's shortcut, outside the agent's file grants: pick other keys".into()));
+        }
     }
     if given.contains_key("monitor_track") {
         s.monitor_insert = s.choose_insert(prefs.monitor_track as i32);
@@ -1249,6 +1255,11 @@ impl Session {
     /// Clamps preferences for this session: a confined one keeps the scripts' shortcuts unpruned.
     pub(crate) fn clamp_prefs(&self, prefs: Prefs) -> Prefs {
         if self.read_roots.is_some() { prefs.clamped_keeping_scripts() } else { prefs.clamped() }
+    }
+
+    /// Whether a command's shortcut in `prefs` is the combination of one of the scripts' bindings in it.
+    fn hidden_script_clash(prefs: &Prefs) -> bool {
+        prefs.script_shortcuts.values().any(|keys| ALL.iter().any(|c| c.scope.is_empty() && !gridkeys::on_grid(c.id) && prefs.shortcut_of(c.id) == keys))
     }
 
     /// The preferences as they stand: the saved ones, with this session's theme and options.
@@ -2201,6 +2212,31 @@ pub(crate) mod tests {
         assert_eq!(seen["recent_projects"], json!([kept]), "only the projects the grants allow");
         assert_eq!(seen["script_shortcuts"], json!({}), "no script's shortcut");
         assert_eq!(stored().script_shortcuts.get("my-script").map(String::as_str), Some("Ctrl+Shift+Y"), "the stored shortcut is kept");
+        store(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A confined preference update cannot take a combination a hidden script holds, and a confined reset keeps
+    /// the scripts' bindings: the next ordinary load would otherwise drop them from the saved preferences.
+    #[test]
+    fn a_confined_update_leaves_a_hidden_scripts_binding_alone() {
+        crate::scope::isolate();
+        let dir = std::env::temp_dir().join(format!("loopcraft-hidden-script-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let allowed = dir.join("allowed");
+        std::fs::create_dir_all(&allowed).unwrap();
+        crate::autosave::set_data_dir(dir.join("data"));
+        store(None);
+        let mut saved = stored();
+        saved.script_shortcuts.insert("my-script".into(), "Ctrl+Shift+Y".into());
+        store(Some(saved));
+
+        let roots = craft_mcp::roots::Roots::required(std::slice::from_ref(&allowed), std::slice::from_ref(&allowed)).unwrap();
+        let mut s = Session::default().with_read_roots(roots);
+        assert!(s.execute("options.set", &json!({"shortcuts": {"file.new": "Ctrl+Shift+Y"}})).is_err(), "a script's combination is not a command's");
+        assert_eq!(stored().script_shortcuts.get("my-script").map(String::as_str), Some("Ctrl+Shift+Y"), "the update left it as it was");
+        s.execute("options.resetShortcuts", &json!({})).unwrap();
+        assert_eq!(stored().script_shortcuts.get("my-script").map(String::as_str), Some("Ctrl+Shift+Y"), "a confined reset keeps the script's binding");
         store(None);
         let _ = std::fs::remove_dir_all(&dir);
     }
