@@ -497,6 +497,8 @@ pub struct Session {
     pub(crate) take_open: bool,
     /// The folder the take being kept is written to: the one of the project it started in (see `recording::take_dir`).
     pub(crate) take_dir: Option<std::path::PathBuf>,
+    /// Set by `replace_project` and read by `run`: the command that ran replaced the project (see `run`).
+    pub(crate) project_replaced: bool,
     pub project: Arc<Project>,
     /// Earlier states, oldest first, each with the label of the command that left it and whether
     /// that step put playlist tracks elsewhere: an undo or redo of such a step disarms the armed
@@ -628,6 +630,7 @@ impl Session {
             record_roots: Vec::new(),
             take_open: false,
             take_dir: None,
+            project_replaced: false,
             renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
             project,
             pattern_ids: Arc::default(),
@@ -1116,6 +1119,7 @@ impl Session {
     /// Replaces the project (new, open): clears history and stops playback. Returns what had to be
     /// repaired in it and which of its samples did not load.
     pub(crate) fn replace_project(&mut self, mut project: Project, path: Option<String>) -> Vec<String> {
+        self.project_replaced = true;
         // The plugin files are settled once, where the project comes in: a relative one is taken from the folder the
         // project came from. Denials belong to the project they were made in, so a new project starts without any.
         let base = hosting::base_of(path.as_deref());
@@ -1290,20 +1294,28 @@ impl Session {
         let markers_before = self.project.markers.clone();
         // The playhead goes back too: a mode switch moves it to the start, which a refused take must not keep.
         let playhead_before = (self.live.start, self.with_renderer(|r| r.pos_ticks()));
-        // The range playback loops in, as the playhead found it: a loop the user set or a loop marker ahead of it,
-        // so removing a marker or moving one counts as well as changing the loop the user set.
-        let loop_before = (playhead_before.1, self.looped(playhead_before.1));
         // The undo and redo steps go back too: a refused step (an undo or redo that restores a record marker) must not keep the step it took.
         let history_before = (self.undo.clone(), self.redo.clone(), self.dirty);
         // A command may save preferences before a confined refusal undoes it: they go back too.
         let prefs_before = prefs::stored();
+        // A take that is open or armed when the command runs is committed into the project it started in. A confined
+        // command may not replace the project meanwhile: the bridge's open would receive the take (see `run` below).
+        let take_pending = self.take_open || self.live.armed;
+        let confined = self.read_roots.is_some() || self.write_roots.is_some();
+        self.project_replaced = false;
         let ran = (cmd.run)(self, params);
+        let replaced = std::mem::take(&mut self.project_replaced);
+        let ran = if replaced && confined && take_pending {
+            Err(Error::Io("a take is open or armed, and it is committed to the project it started in: another project cannot be opened or created from a confined request until it ends".into()))
+        } else {
+            ran
+        };
         // Taken before the take check: a refused take puts the song mode back, so the mode the command left is read here.
         let mode_moved = self.song_mode != recording_before.3;
         // Only a take the grants refuse after the command ran undoes the preferences it saved: a command
         // that failed by itself keeps what it stored (`file.recent` removes a missing project and says so).
         let undo_prefs = ran.is_ok();
-        let result = ran.and_then(|value| self.confine_started_recording(recording_before, markers_before, loop_before).map(|()| value));
+        let result = ran.and_then(|value| self.confine_started_recording(recording_before, &markers_before).map(|()| value));
         if result.is_err() {
             // What it let go of comes back as it was.
             self.unkept.clear();
@@ -1494,54 +1506,30 @@ impl Session {
         reply
     }
 
-    /// The record markers the song has, as they stand: a command that adds one, or moves one, during playback starts
-    /// a take when the song passes it.
-    fn record_markers(&self) -> Vec<loopcraft_project::Tick> {
-        self.project.markers.iter().filter(|marker| marker.kind == MarkerKind::Record).map(|marker| marker.tick).collect()
-    }
-
-    /// After a command in a confined session (read or write roots set): when it started a take (it
-    /// armed Record, switched audio recording on while armed, or began playback while Record was
-    /// armed), the take is pinned to the session's write folders. A refused folder, or a session
-    /// without write folders, undoes the command: audio recording, Record and playback go back to
-    /// `before`, and playback the command started is stopped.
-    /// `before` is audio recording, Record and playback as they were when the command began.
+    /// After a command in a confined session (read or write roots set): when it started a take, the take is pinned to the
+    /// session's write folders. A refused folder, or a session without write folders, undoes the command: audio recording,
+    /// Record and playback go back to `before`, and playback the command started is stopped.
+    /// `before` is audio recording, Record and playback as they were when the command began; `markers_before` the markers
+    /// then. A take starts when Record is armed or audio recording is switched on by the command, when playback begins
+    /// with audio recording on, or when unarmed playback with audio recording on can reach a record marker (the project
+    /// has one before or after the command). That one condition covers every command that moves playback (a seek, a marker
+    /// jump, a removed Stop marker, a loop change) without a list of them.
     /// Clears the pins once no take can start: Record is off, nothing plays and the desktop has no take open.
-    fn confine_started_recording(
-        &mut self,
-        before: (bool, bool, bool, bool),
-        markers_before: Vec<loopcraft_project::Marker>,
-        loop_before: (f64, Option<(u32, u32)>),
-    ) -> Result<()> {
+    fn confine_started_recording(&mut self, before: (bool, bool, bool, bool), markers_before: &[loopcraft_project::Marker]) -> Result<()> {
         let (audio_before, armed_before, playing_before, song_before) = before;
         let recording = self.record_audio && self.live.armed;
         let playing = self.with_renderer(|r| r.playing);
-        // A take this command starts: Record armed or audio recording switched on by it, or playback it
-        // begins while audio recording is on (a record marker may arm Record during that playback, so its
-        // folders are pinned now). Playback that was already running is not this command's: an unrelated
-        // command during it takes no grant.
+        // Playback that the command begins while audio recording is on.
         let started_playback = !playing_before && playing && self.record_audio;
-        // Audio recording switched on by `options.set` during playback that is already running: a record
-        // marker may arm Record in it, so the folders are pinned now as well.
+        // Audio recording switched on by `options.set` during playback that is already running.
         let audio_switched_on = !audio_before && self.record_audio && playing;
-        // Any change to the markers during unarmed playback with audio recording on can change which record markers playback
-        // reaches: removing a Stop (end) marker lets a record marker beyond it be reached, and a Pause or Jump moves playback on.
-        // Such a change is pinned now whenever a record marker is in either project: a record marker that playback reaches
-        // arms Record (the desktop arms it, with the bridge's roots already restored), so its folders must be pinned first.
-        // A record marker is reached only in song mode, so a switch to song mode during such playback counts too.
-        let markers = self.record_markers();
-        let reach_changed = self.record_audio
+        // Unarmed playback with audio recording on, and a record marker in the project before or after the command.
+        let reaches_record = self.record_audio
             && playing
-            && !armed_before
-            && self.project.markers != markers_before
-            && (!markers.is_empty() || markers_before.iter().any(|marker| marker.kind == MarkerKind::Record));
-        let entered_song = !song_before && self.song_mode && self.record_audio && playing && !armed_before && !markers.is_empty();
-        // A change of the range playback loops in, from the user's loop or a loop marker (added, moved or removed),
-        // during such playback can bring a record marker into reach (one outside the loop plays once the loop is
-        // cleared): it starts a take as a marker the song reaches does. Compared at the tick the command started on.
-        let (loop_tick, loop_was) = loop_before;
-        let loop_reaches = self.looped(loop_tick) != loop_was && self.record_audio && playing && !armed_before && self.song_mode && !markers.is_empty();
-        let started = started_playback || audio_switched_on || reach_changed || entered_song || loop_reaches || (recording && !(audio_before && armed_before));
+            && !self.live.armed
+            && (markers_before.iter().any(|marker| marker.kind == MarkerKind::Record)
+                || self.project.markers.iter().any(|marker| marker.kind == MarkerKind::Record));
+        let started = started_playback || audio_switched_on || reaches_record || (recording && !(audio_before && armed_before));
         // Pins last while Record is armed or playback runs (a marker may arm it). Once both have stopped, a
         // take that never came holds nothing, so a later request is not checked against this one's folders.
         if !self.live.armed && !playing && !self.take_open {

@@ -1512,13 +1512,24 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A curve on an installed plugin parameter follows the plugin, and goes with it when the plugin is removed.
     #[test]
     fn a_curve_on_an_installed_plugins_parameter_follows_its_plugin_and_goes_with_it() {
         use loopcraft_project::Hosted;
         let mut s = Session::default();
         let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
-        let installed =
-            |name: &str, uid: u64, instrument: bool| Plugin::of_hosted(Hosted { id: name.into(), name: name.into(), uid, ..Hosted::default() }, instrument);
+        let installed = |name: &str, uid: u64, instrument: bool| {
+            Plugin::of_hosted(
+                Hosted {
+                    path: std::env::temp_dir().join(format!("{name}.clap")).to_string_lossy().into_owned(),
+                    id: name.into(),
+                    name: name.into(),
+                    uid,
+                    ..Hosted::default()
+                },
+                instrument,
+            )
+        };
         let project = s.edit();
         project.mixer[2].effects =
             [("Verb", 9101), ("Echo", 9102)].map(|(name, uid)| EffectSlot { plugin: installed(name, uid, false), ..EffectSlot::default() }).to_vec();
@@ -1564,6 +1575,7 @@ mod tests {
         }
         struct Loads;
         impl Loader for Loads {
+            /// The stand-in loader: it loads the plugin the test entry names.
             fn load(&self, entry: &Hosted, _: &[u8], _: f32, _: usize) -> std::result::Result<Box<dyn hosted::Plugin>, String> {
                 // Only these: every other plugin of the engine's tests still fails to load.
                 match entry.id.as_str() {
@@ -1577,7 +1589,16 @@ mod tests {
         // Two sessions, each with its own plugin under the same uid.
         let session = |id: &str| {
             let mut s = Session::default();
-            s.edit().channels[1].plugin = Plugin::of_hosted(Hosted { id: id.into(), name: id.into(), uid: 9301, ..Hosted::default() }, true);
+            s.edit().channels[1].plugin = Plugin::of_hosted(
+                Hosted {
+                    path: std::env::temp_dir().join(format!("{id}.clap")).to_string_lossy().into_owned(),
+                    id: id.into(),
+                    name: id.into(),
+                    uid: 9301,
+                    ..Hosted::default()
+                },
+                true,
+            );
             s.execute("channel.select", &json!({"channel": 0})).unwrap();
             for _ in 0..500 {
                 if s.with_renderer(|r| r.hosts().get(9301).is_some()) {

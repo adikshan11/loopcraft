@@ -89,7 +89,13 @@ fn folder(name: &str) -> PathBuf {
 /// kept with the settings `state`.
 fn project(test: &str, state: &[u8]) -> Project {
     let plugin = |id: &str, uid| {
-        let mut hosted = Hosted { id: format!("{test}-{id}"), name: id.into(), uid, ..Hosted::default() };
+        let mut hosted = Hosted {
+            path: std::env::temp_dir().join(format!("{test}-{id}.clap")).to_string_lossy().into_owned(),
+            id: format!("{test}-{id}"),
+            name: id.into(),
+            uid,
+            ..Hosted::default()
+        };
         hosted.set_state(state);
         hosted
     };

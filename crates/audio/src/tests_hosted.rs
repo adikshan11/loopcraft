@@ -196,8 +196,9 @@ impl Loader for Stand {
     }
 }
 
+/// A stand-in plugin entry whose file is absolute, so the loader guard accepts it.
 fn entry(id: &str, uid: u64) -> Entry {
-    Entry { path: "stand.clap".into(), id: id.into(), name: id.into(), uid, ..Entry::default() }
+    Entry { path: std::env::temp_dir().join("stand.clap").to_string_lossy().into_owned(), id: id.into(), name: id.into(), uid, ..Entry::default() }
 }
 
 /// A project at 120 BPM whose one channel is the stand-in instrument, centred, at full level.

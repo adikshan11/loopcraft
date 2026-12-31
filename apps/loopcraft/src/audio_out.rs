@@ -853,11 +853,15 @@ mod tests {
     static PROBED: Mutex<Option<Arc<Mutex<Renderer>>>> = Mutex::new(None);
     static PROBES: Mutex<Vec<(f32, bool)>> = Mutex::new(Vec::new());
 
+    /// The renderer stays free while plugins are loaded again for a device, so the audio thread is not held.
     #[test]
     fn the_renderer_is_free_while_plugins_are_loaded_again_for_a_device() {
         loopcraft_audio::hosted::set_loader(Box::new(Stand));
         let mut p = Project::default();
-        let plugin = Plugin::of_hosted(Hosted { id: "probe".into(), uid: 6, ..Hosted::default() }, false);
+        let plugin = Plugin::of_hosted(
+            Hosted { path: std::env::temp_dir().join("probe.clap").to_string_lossy().into_owned(), id: "probe".into(), uid: 6, ..Hosted::default() },
+            false,
+        );
         p.mixer[0].effects.push(EffectSlot { plugin, ..EffectSlot::default() });
         let renderer = Arc::new(Mutex::new(Renderer::new(Arc::new(p), Arc::new(loopcraft_audio::SampleBank::new()), 44100.0)));
         *PROBED.lock().unwrap_or_else(PoisonError::into_inner) = Some(renderer.clone());
@@ -880,7 +884,10 @@ mod tests {
     fn rated(uid: u64, enabled: bool) -> Arc<Project> {
         loopcraft_audio::hosted::set_loader(Box::new(Stand));
         let mut p = Project::default();
-        let plugin = Plugin::of_hosted(Hosted { id: "rated".into(), uid, ..Hosted::default() }, false);
+        let plugin = Plugin::of_hosted(
+            Hosted { path: std::env::temp_dir().join("rated.clap").to_string_lossy().into_owned(), id: "rated".into(), uid, ..Hosted::default() },
+            false,
+        );
         p.mixer[0].effects.push(EffectSlot { plugin, enabled, ..EffectSlot::default() });
         Arc::new(p)
     }
@@ -953,15 +960,20 @@ mod tests {
         assert!(signals.live.load(Ordering::Relaxed));
     }
 
+    /// A retune staged before a plugin edit landed is staged again, so the edit and the retune both reach the renderer.
     #[test]
     fn a_retune_staged_before_a_plugin_edit_landed_is_staged_again() {
         let (renderer, signals, cancelled) = (rated_renderer(4), Signals::default(), AtomicBool::new(false));
         let staged = renderer.lock().unwrap_or_else(PoisonError::into_inner).basis().retune(48000.0);
         // Meanwhile an edit adds a plugin, and the worker finishes loading it.
         let mut edited = (*rated(4, true)).clone();
-        edited.mixer[0]
-            .effects
-            .push(EffectSlot { plugin: Plugin::of_hosted(Hosted { id: "rated".into(), uid: 5, ..Hosted::default() }, false), ..EffectSlot::default() });
+        edited.mixer[0].effects.push(EffectSlot {
+            plugin: Plugin::of_hosted(
+                Hosted { path: std::env::temp_dir().join("rated.clap").to_string_lossy().into_owned(), id: "rated".into(), uid: 5, ..Hosted::default() },
+                false,
+            ),
+            ..EffectSlot::default()
+        });
         let edited = Arc::new(edited);
         {
             let mut r = renderer.lock().unwrap_or_else(PoisonError::into_inner);

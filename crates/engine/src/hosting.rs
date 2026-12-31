@@ -243,10 +243,17 @@ pub(crate) fn settle_path(base: Option<&std::path::Path>, path: &str) -> String 
     if path.is_empty() || std::path::Path::new(path).is_absolute() {
         return path.to_string();
     }
-    // A bare project file name has an empty parent: it names no folder, so the working folder is the base.
-    let base = base.filter(|folder| !folder.as_os_str().is_empty()).map(std::path::Path::to_path_buf);
-    match base.or_else(|| std::env::current_dir().ok()) {
-        Some(base) => base.join(path).to_string_lossy().into_owned(),
+    // A bare project file name has an empty parent: it names no folder, so the working folder is the base. A relative
+    // folder (a project opened as `sessions/song.loopproj`) is taken from the working folder too, so the settled file is
+    // absolute whatever path the project came in by.
+    let cwd = std::env::current_dir().ok();
+    let folder = match base.filter(|folder| !folder.as_os_str().is_empty()) {
+        Some(folder) if folder.is_absolute() => Some(folder.to_path_buf()),
+        Some(folder) => cwd.map(|cwd| cwd.join(folder)),
+        None => cwd,
+    };
+    match folder {
+        Some(folder) => folder.join(path).to_string_lossy().into_owned(),
         None => path.to_string(),
     }
 }
@@ -493,6 +500,24 @@ mod tests {
         s.hearable_plugin(&mut slot.plugin);
         assert!(slot.plugin.hosted.is_none(), "an effect's copy is left out the same way");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A project in a relative folder settles its relative plugin file under the working folder, so the loader is never
+    /// given a path that is still relative: `sessions/song.loopproj` with `plugins/synth.clap` names
+    /// `<working folder>/sessions/plugins/synth.clap`, the file the project's copies load.
+    #[test]
+    fn a_plugin_beside_a_relative_project_folder_settles_under_the_working_folder() {
+        let cwd = std::env::current_dir().unwrap();
+        let expected = cwd.join("sessions").join("plugins").join("synth.clap");
+        let settled = settle_path(Some(std::path::Path::new("sessions")), "plugins/synth.clap");
+        assert_eq!(std::path::Path::new(&settled), expected, "settled from a relative folder");
+        let mut s = Session::default();
+        let mut project = (*s.project).clone();
+        let hosted = Hosted { path: "plugins/synth.clap".into(), id: "synth".into(), name: "SYNTH".into(), uid: 12, ..Hosted::default() };
+        project.channels[0].plugin = Plugin::of_hosted(hosted, true);
+        s.replace_project(project, Some("sessions/song.loopproj".into()));
+        let kept = s.project.hosted().next().map(|h| std::path::PathBuf::from(&h.path));
+        assert_eq!(kept, Some(expected), "the project keeps the settled file, not `sessions/plugins/synth.clap`");
     }
 
     #[test]

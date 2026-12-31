@@ -31,6 +31,12 @@ pub(crate) struct Rollback {
     last_drag: Option<String>,
     monitor_insert: Option<(i32, u64)>,
     metronome_insert: Option<(i32, u64)>,
+    /// The plugins and files the grants of a confined session refused, as they stood: a refused replacement of the
+    /// project must not clear them.
+    denied_hosts: std::collections::BTreeSet<u64>,
+    denied_files: std::collections::BTreeSet<String>,
+    /// The file the project was opened from or saved to: a replacement sets it, so a refused one puts it back.
+    path: Option<String>,
 }
 
 impl Rollback {
@@ -52,6 +58,9 @@ impl Rollback {
             last_drag: s.last_drag.clone(),
             monitor_insert: s.monitor_insert,
             metronome_insert: s.metronome_insert,
+            denied_hosts: s.denied_hosts.clone(),
+            denied_files: s.denied_files.clone(),
+            path: s.path.clone(),
         }
     }
 
@@ -72,5 +81,8 @@ impl Rollback {
         s.last_drag = self.last_drag;
         s.monitor_insert = self.monitor_insert;
         s.metronome_insert = self.metronome_insert;
+        s.denied_hosts = self.denied_hosts;
+        s.denied_files = self.denied_files;
+        s.path = self.path;
     }
 }

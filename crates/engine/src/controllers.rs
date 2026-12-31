@@ -1370,10 +1370,14 @@ mod tests {
         std::fs::remove_dir(path).unwrap();
     }
 
+    /// Promoting an imported plugin parameter keeps both controller links when the promotion fails.
     #[test]
     fn promoting_an_imported_plugin_parameter_preserves_both_links_on_error() {
         let mut project = Project::default();
-        project.channels[0].plugin = loopcraft_project::Plugin::of_hosted(loopcraft_project::Hosted { uid: 7, ..Default::default() }, true);
+        project.channels[0].plugin = loopcraft_project::Plugin::of_hosted(
+            loopcraft_project::Hosted { path: std::env::temp_dir().join("synth.clap").to_string_lossy().into_owned(), uid: 7, ..Default::default() },
+            true,
+        );
         let imported =
             ControllerLink { channel: 0, cc: 20, target: Target::ChannelPluginParam { channel: project.channels[0].id, id: 40 }, mapping: Mapping::Default };
         project.controllers.push(imported.clone());

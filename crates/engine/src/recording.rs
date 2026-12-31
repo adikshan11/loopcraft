@@ -1429,11 +1429,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A bridged `file.open` during a confined take that is still open in the desktop: the take is kept where it
-    /// was recorded, not committed under the opened project. Each stop comes first: with `disarm_on_stop` the stop
-    /// turns Record off, and the pins must still hold until the desktop ends the take.
+    /// A bridged `file.open` during a confined take that is still open in the desktop is refused: the take is committed
+    /// into the project it started in, so an opened project must not receive it. Each stop comes first: with
+    /// `disarm_on_stop` the stop turns Record off, and the pins must still hold until the desktop ends the take.
     #[test]
-    fn a_bridged_open_during_a_take_keeps_it_in_its_folder() {
+    fn a_bridged_open_during_a_take_is_refused() {
         for disarm in [false, true] {
             let (mut s, dir) = session(if disarm { "open-during-take-disarm" } else { "open-during-take" });
             crate::scope::isolate();
@@ -1451,9 +1451,15 @@ mod tests {
             s.set_take_open(true);
             s.execute("transport.stop", &json!({})).unwrap();
             assert_eq!(!s.live.armed, disarm, "the stop turns Record off only with disarm_on_stop");
-            s.execute("file.open", &json!({"path": elsewhere.to_str().unwrap()})).unwrap();
+            let opened = s.execute("file.open", &json!({"path": elsewhere.to_str().unwrap()}));
+            assert!(opened.is_err(), "a bridged open is refused while the take is open (disarm {disarm}): {opened:?}");
+            assert_eq!(
+                s.path.as_deref(),
+                Some(inside.join("song.loopproj").to_str().unwrap()),
+                "the project stays the one the take started in (disarm {disarm})"
+            );
             assert!(!s.record_roots.is_empty(), "the pins hold while the take is open (disarm {disarm})");
-            assert!(!s.take_folder_refused(), "the take is kept in the folder it started in, not the opened project's (disarm {disarm})");
+            assert!(!s.take_folder_refused(), "the take's folder is still the one it started in (disarm {disarm})");
             assert_eq!(s.take_dir().unwrap(), inside.join("recordings"), "the take's folder is the one it started in (disarm {disarm})");
             s.set_take_open(false);
             let _ = std::fs::remove_dir_all(&dir);
@@ -1484,8 +1490,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A seek past a Stop marker to a record marker during unarmed song playback with audio recording on is a take start:
+    /// playback now reaches the record marker, which arms Record. Refused where the write folders do not cover the take.
+    #[test]
+    fn a_seek_that_reaches_a_record_marker_is_a_take_start() {
+        let (mut s, dir) = session("seek-reaches-record");
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
+        s.execute("marker.add", &json!({"kind": "end", "tick": 240})).unwrap();
+        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
+        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
+        s.execute("transport.play", &json!({})).unwrap();
+        s.record_audio = true;
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        assert!(
+            s.execute("transport.seek", &json!({"tick": 300})).is_err(),
+            "the seek lets playback reach the record marker: a take outside the write folders is refused"
+        );
+        assert!(!s.live.armed, "the refused seek does not arm Record");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A take the desktop starts with no pinned folders is kept in the folder of the project it started in. A bridged
-    /// request that opens another project during the take (under grants for that folder only) does not move the commit.
+    /// request that tries to open another project during the take (under grants for that folder only) is refused, so
+    /// the commit still lands in the project the take started in.
     #[test]
     fn a_desktop_take_is_kept_in_the_project_it_started_in() {
         let (mut s, dir) = session("take-kept-in-its-project");
@@ -1504,7 +1534,8 @@ mod tests {
         // The bridged request opens the other project under grants for its folder only.
         s.read_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&other), std::slice::from_ref(&other)).unwrap());
         s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&other), std::slice::from_ref(&other)).unwrap());
-        s.execute("file.open", &json!({"path": elsewhere.to_str().unwrap()})).unwrap();
+        let opened = s.execute("file.open", &json!({"path": elsewhere.to_str().unwrap()}));
+        assert!(opened.is_err(), "a bridged open is refused while the desktop's take is open: {opened:?}");
         // The bridge restores the desktop's own grants, which are none.
         s.read_roots = None;
         s.write_roots = None;

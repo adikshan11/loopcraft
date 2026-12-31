@@ -1309,7 +1309,7 @@ mod tests {
     fn installed(name: &str, uid: u64, instrument: bool) -> Plugin {
         let hosted = loopcraft_project::Hosted {
             format: loopcraft_project::Format::Vst3,
-            path: "x.vst3".into(),
+            path: std::env::temp_dir().join("x.vst3").to_string_lossy().into_owned().into(),
             id: name.into(),
             name: name.into(),
             uid,
