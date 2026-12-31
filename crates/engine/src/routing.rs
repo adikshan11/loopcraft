@@ -1519,6 +1519,7 @@ mod tests {
         crate::test_plugins::install();
         let dir = std::env::temp_dir().join(format!("loopcraft-mixer-confined-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("knobs.clap"), b"").unwrap();
         let hosted = loopcraft_project::Hosted {
             path: dir.join("knobs.clap").to_string_lossy().into_owned(),
             id: "knobs".into(),

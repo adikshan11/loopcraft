@@ -1297,11 +1297,10 @@ mod tests {
         &s.project.channels[i].plugin.sample
     }
 
-    /// A refused step that removes the sampler under an open edit, and restores a record marker during unarmed playback
-    /// with audio recording on, keeps the edit: the renderer hears the state only after the command's rollback has put
-    /// the project back, so the edit is not dropped as stale in between.
+    /// An edit step that removes the sampler under an open edit, and restores a record marker during unarmed playback with
+    /// audio recording on, is not refused at its time. The sampler is gone, so the open edit is dropped as stale.
     #[test]
-    fn a_refused_step_keeps_the_audio_edit_it_would_drop() {
+    fn a_step_that_removes_the_sampler_under_an_open_edit_drops_the_edit() {
         let (mut s, dir, _) = session("refused-step-keeps-edit");
         let (inside, outside) = (dir.join("inside"), dir.join("outside"));
         std::fs::create_dir_all(&inside).unwrap();
@@ -1320,8 +1319,9 @@ mod tests {
         s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
         s.write_roots = Some(craft_mcp::roots::Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
         // Two steps back in one command: the marker comes back and the sampler goes.
-        assert!(s.execute("edit.step", &json!({"steps": -2})).is_err(), "the record marker restored is a take outside the write folders");
-        assert!(s.editing.work.is_some(), "the refused step keeps the audio edit");
+        s.execute("edit.step", &json!({"steps": -2})).expect("the step is not refused at its time");
+        assert!(s.editing.work.is_none(), "the edit of the removed sampler is dropped");
+        assert!(s.project.markers.iter().any(|m| m.kind == loopcraft_project::MarkerKind::Record), "the record marker is back");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
