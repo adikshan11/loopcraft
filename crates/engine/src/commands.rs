@@ -588,7 +588,8 @@ fn save_path(s: &Session, p: &Value) -> Result<String> {
 /// read the project it replaces and the backup folder is inside its write folders.
 fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
     let path = save_path(s, p)?;
-    if std::path::Path::new(&path).is_file() && crate::workspace::keeps_backups() {
+    let existed = std::path::Path::new(&path).is_file();
+    if existed && crate::workspace::keeps_backups() {
         if let Some(roots) = &s.read_roots
             && roots.check(std::path::Path::new(&path), craft_mcp::roots::Access::Read).is_err()
         {
@@ -614,8 +615,12 @@ fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(Error::BadParam(format!("cannot overwrite {path}: the list of its backups is a link, which LoopCraft does not follow")));
         }
     }
+    // A confined save checks the backup grants only over a file it finds. A save that found none may not keep
+    // a backup if a file appears before its write: the write refuses that file (see `write_project_as`).
+    let confined = s.read_roots.is_some() || s.write_roots.is_some();
+    let backup = existed || !confined;
     let json = project_bytes(s)?;
-    let out = crate::workspace::write_project(&path, &json).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    let out = crate::workspace::write_project_as(&path, &json, backup).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     Ok(finish_save(s, path, out))
 }
 

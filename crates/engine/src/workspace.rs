@@ -771,11 +771,19 @@ impl AtomicFs for Replacing<'_> {
 /// is none. A backup that fails is a warning, never a failed save. Older backups go only once the
 /// file is written: a save that fails leaves the backups as they were.
 pub(crate) fn write_project(path: &str, json: &[u8]) -> std::io::Result<Value> {
-    let fs = Replacing { replaced: Cell::new(false), rename: &|from, to| RealFs.rename(from, to), sync_dir: &|dir| RealFs.sync_dir(dir), written: &|| {} };
-    write_project_with(&fs, path, json)
+    write_project_as(path, json, true)
 }
 
-fn write_project_with(fs: &Replacing, path: &str, json: &[u8]) -> std::io::Result<Value> {
+/// [`write_project`] with `backup` telling whether the file it replaces may be kept as a backup. A save
+/// that checked the backup grants only over a file it found, and then finds a file, passes `false`: the
+/// write is refused under the lock, so nothing is copied into a backup folder it never checked.
+pub(crate) fn write_project_as(path: &str, json: &[u8], backup: bool) -> std::io::Result<Value> {
+    let fs = Replacing { replaced: Cell::new(false), rename: &|from, to| RealFs.rename(from, to), sync_dir: &|dir| RealFs.sync_dir(dir), written: &|| {} };
+    write_project_with(&fs, path, json, backup)
+}
+
+/// The write behind [`write_project_as`], over the file system `fs`, so a test can make each step fail.
+fn write_project_with(fs: &Replacing, path: &str, json: &[u8], backup: bool) -> std::io::Result<Value> {
     let file = Path::new(path);
     if is_list(file) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "LoopCraft keeps its list of backups with this file"));
@@ -789,6 +797,9 @@ fn write_project_with(fs: &Replacing, path: &str, json: &[u8]) -> std::io::Resul
     let _turn = take_save_turn(file).map_err(refused)?;
     // A first save replaces nothing. The file is copied as it stands, never read whole.
     let replacing = file.is_file();
+    if replacing && !backup {
+        return Err(std::io::Error::other("the project file appeared after its backup was checked, so the project was not saved: save again"));
+    }
     let (kept, noted) = match if replacing { make_backup(path, Some(written(file)), |part| std::fs::copy(file, part).map(drop)) } else { Ok(None) } {
         Ok(Some((kept, noted))) => (Ok(Some(kept)), noted),
         Ok(None) => (Ok(None), None),
@@ -1594,12 +1605,12 @@ pub(crate) mod tests {
             Err(std::io::Error::other("refused"))
         };
         let fs = Replacing { replaced: Cell::new(false), rename: &refuse, sync_dir: &|dir| RealFs.sync_dir(dir), written: &|| {} };
-        assert!(write_project_with(&fs, path, b"mine").is_err());
+        assert!(write_project_with(&fs, path, b"mine", true).is_err());
         assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), texts()), ("theirs", vec!["their autosave".to_string()]));
         // One that fails after that leaves the version it replaced in its backup.
         let fail = |_: &Path| Err(std::io::Error::other("not flushed"));
         let fs = Replacing { replaced: Cell::new(false), rename: &|from, to| RealFs.rename(from, to), sync_dir: &fail, written: &|| {} };
-        let failed = write_project_with(&fs, path, b"mine!!");
+        let failed = write_project_with(&fs, path, b"mine!!", true);
         if cfg!(unix) {
             assert!(failed.is_err());
         }
@@ -1637,7 +1648,7 @@ pub(crate) mod tests {
                         }
                     };
                     let fs = Replacing { replaced: Cell::new(false), rename: &slow, sync_dir: &|dir| RealFs.sync_dir(dir), written: &late };
-                    write_project_with(&fs, path, b"first").unwrap();
+                    write_project_with(&fs, path, b"first", true).unwrap();
                 });
                 paused.recv().unwrap();
                 write_project(path, b"second").unwrap()
@@ -1914,6 +1925,31 @@ mod linked_list_tests {
         assert!(s.execute("file.save", &serde_json::json!({"path": path.to_string_lossy()})).is_err(), "refused");
         assert_eq!(std::fs::read(&path).unwrap(), b"original", "the project keeps what it had");
         assert_eq!(std::fs::read(&target).unwrap(), b"[]", "the link's target is not changed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save that may not keep a backup is refused when the file has appeared by its write: nothing is copied into
+    /// the backup folder and the file keeps what it had. A save that may back up, and a first save over no file,
+    /// go on as before.
+    #[test]
+    fn a_save_that_may_not_back_up_refuses_a_file_that_appeared() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-no-backup-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::scope::isolate();
+        crate::autosave::set_data_dir(dir.join("data"));
+        let path = dir.join("song.loopproj");
+        let path_str = path.to_str().unwrap();
+        std::fs::write(&path, b"other save").unwrap();
+        assert!(write_project_as(path_str, b"refused", false).is_err(), "a file that appeared is not replaced without its backup check");
+        assert_eq!(std::fs::read(&path).unwrap(), b"other save", "the file keeps what it had");
+        assert!(!backups().iter().any(|b| b.project == "song"), "no backup is made under the refusal");
+        let out = write_project_as(path_str, b"allowed", true).unwrap();
+        assert!(out["backup"].is_string(), "a save that may back up keeps its copy: {out}");
+        let fresh = dir.join("fresh.loopproj");
+        let out = write_project_as(fresh.to_str().unwrap(), b"first", false).unwrap();
+        assert!(out["backup"].is_null(), "a first save over no file keeps no backup: {out}");
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"first");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
