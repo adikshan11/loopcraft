@@ -51,6 +51,8 @@ fn save_state(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(crate::with_warnings(json!({"path": path}), unkept.into_iter().collect()))
 }
 
+/// Loads a channel state file into the channel `channel` names: its instrument and settings, with the installed plugin's file
+/// settled as it comes in (see `hosting::settle_plugin`). A file that is not a channel state is refused.
 fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
     let not_a_state = |why: String| Error::Io(format!("{path} is not a channel state: {why}"));
@@ -60,7 +62,9 @@ fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
     if !json.get("plugin").is_some_and(Value::is_object) {
         return Err(not_a_state("it names no instrument".into()));
     }
-    let state: Channel = serde_json::from_value(json).map_err(|e| not_a_state(e.to_string()))?;
+    let mut state: Channel = serde_json::from_value(json).map_err(|e| not_a_state(e.to_string()))?;
+    // Its installed plugin's file is settled as it comes in, as a project's is: the loader never gets a name it would look up.
+    crate::hosting::settle_plugin(&mut state.plugin, crate::hosting::base_of(s.path.as_deref()).as_deref());
     if !state.plugin.kind.is_generator() {
         return Err(not_a_state(format!("{} is an effect", state.plugin.kind.label())));
     }
@@ -89,6 +93,25 @@ fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A channel state whose installed plugin names a bare file is settled as it loads, through the command: the session
+    /// holds the file the working folder names, so the loader is never given the bare name to search for.
+    #[test]
+    fn a_channel_state_settles_its_plugin_file_as_it_loads() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-chanstate-settles-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hosted = loopcraft_project::Hosted { path: "bare-synth.clap".into(), id: "synth".into(), name: "SYNTH".into(), uid: 3, ..Default::default() };
+        let state = Channel { plugin: loopcraft_project::Plugin::of_hosted(hosted, true), ..Channel::default() };
+        let path = dir.join("synth.loopchan");
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let mut s = Session::default();
+        s.execute("channel.add", &json!({"kind": "pluck"})).unwrap();
+        s.execute("channel.loadState", &json!({"channel": s.channel, "path": path.to_str().unwrap()})).unwrap();
+        let loaded = s.project.channels[s.channel].plugin.hosted.as_ref().map(|h| h.path.clone());
+        let settled = std::env::current_dir().unwrap().join("bare-synth.clap").to_string_lossy().into_owned();
+        assert_eq!(loaded, Some(settled), "the plugin file is settled onto the working folder as it loads");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_channel_state_round_trips_and_a_wild_or_foreign_file_does_no_harm() {

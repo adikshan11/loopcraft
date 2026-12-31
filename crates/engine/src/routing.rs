@@ -689,6 +689,8 @@ fn save_state(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(crate::with_warnings(json!({"path": path}), unkept))
 }
 
+/// Loads a mixer track state file into the track `insert` names: its effects, with each installed effect's file settled as
+/// it comes in (see `hosting::settle_plugin`). A file that is not a mixer track state is refused.
 fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
     let not_a_state = |why: String| Error::Io(format!("{path} is not a mixer track state: {why}"));
@@ -698,7 +700,12 @@ fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
     if !json.get("effects").is_some_and(Value::is_array) {
         return Err(not_a_state("it lists no effects".into()));
     }
-    let state: Insert = serde_json::from_value(json).map_err(|e| not_a_state(e.to_string()))?;
+    let mut state: Insert = serde_json::from_value(json).map_err(|e| not_a_state(e.to_string()))?;
+    // Each effect's installed file is settled as it comes in, as a project's is (see `hosting::settle_plugin`).
+    let base = crate::hosting::base_of(s.path.as_deref());
+    for slot in &mut state.effects {
+        crate::hosting::settle_plugin(&mut slot.plugin, base.as_deref());
+    }
     let effects = state.effects.len().min(MAX_EFFECTS);
     let at = index(p, "insert", s.insert)?;
     // What named the effects the track had goes with them; the links of the effects it gets name

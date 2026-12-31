@@ -495,6 +495,8 @@ pub struct Session {
     /// The desktop has a take open: its capture is still to be committed, so the pins stay even when Record
     /// is off and playback has stopped (a stop that disarms can come before the desktop ends the take).
     pub(crate) take_open: bool,
+    /// The folder the take being kept is written to: the one of the project it started in (see `recording::take_dir`).
+    pub(crate) take_dir: Option<std::path::PathBuf>,
     pub project: Arc<Project>,
     /// Earlier states, oldest first, each with the label of the command that left it and whether
     /// that step put playlist tracks elsewhere: an undo or redo of such a step disarms the armed
@@ -625,6 +627,7 @@ impl Session {
             write_roots: None,
             record_roots: Vec::new(),
             take_open: false,
+            take_dir: None,
             renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
             project,
             pattern_ids: Arc::default(),
@@ -1115,7 +1118,7 @@ impl Session {
     pub(crate) fn replace_project(&mut self, mut project: Project, path: Option<String>) -> Vec<String> {
         // The plugin files are settled once, where the project comes in: a relative one is taken from the folder the
         // project came from. Denials belong to the project they were made in, so a new project starts without any.
-        let base = path.as_deref().map(std::path::Path::new).and_then(std::path::Path::parent).map(std::path::Path::to_path_buf);
+        let base = hosting::base_of(path.as_deref());
         for hosted in project.hosted_mut() {
             hosted.path = hosting::settle_path(base.as_deref(), &hosted.path);
         }
@@ -1284,7 +1287,7 @@ impl Session {
         // Record and playback as the command found them: a confined command that starts a take it
         // may not keep fails here, inside this command, so the rollback below undoes the whole of it.
         let recording_before = (self.record_audio, self.live.armed, self.with_renderer(|r| r.playing), self.song_mode);
-        let markers_before = self.record_markers();
+        let markers_before = self.project.markers.clone();
         // The playhead goes back too: a mode switch moves it to the start, which a refused take must not keep.
         let playhead_before = (self.live.start, self.with_renderer(|r| r.pos_ticks()));
         // The range playback loops in, as the playhead found it: a loop the user set or a loop marker ahead of it,
@@ -1334,6 +1337,10 @@ impl Session {
             // The renderer hears the restored mode and project before the playhead moves: a jump asked for while it
             // still plays in song mode waits for a later line instead of moving now.
             self.sync();
+            // Playback that the refused command started is stopped, now that the state it came with is back.
+            if !recording_before.2 && self.with_renderer(|r| r.playing) {
+                self.with_renderer(|r| r.stop());
+            }
             // Playback that was running keeps its place, unless the command moved the start or the mode (a switch to
             // song mode seeks to the start). A stopped transport only moves when the command ran it: it goes back.
             if start_moved || mode_moved || !recording_before.2 {
@@ -1503,7 +1510,7 @@ impl Session {
     fn confine_started_recording(
         &mut self,
         before: (bool, bool, bool, bool),
-        markers_before: Vec<loopcraft_project::Tick>,
+        markers_before: Vec<loopcraft_project::Marker>,
         loop_before: (f64, Option<(u32, u32)>),
     ) -> Result<()> {
         let (audio_before, armed_before, playing_before, song_before) = before;
@@ -1517,40 +1524,55 @@ impl Session {
         // Audio recording switched on by `options.set` during playback that is already running: a record
         // marker may arm Record in it, so the folders are pinned now as well.
         let audio_switched_on = !audio_before && self.record_audio && playing;
-        // A record marker this command added, during playback with audio recording on, arms Record when the
-        // song passes it (the desktop arms it, with the bridge's roots already restored): its folders are pinned now.
+        // Any change to the markers during unarmed playback with audio recording on can change which record markers playback
+        // reaches: removing a Stop (end) marker lets a record marker beyond it be reached, and a Pause or Jump moves playback on.
+        // Such a change is pinned now whenever a record marker is in either project: a record marker that playback reaches
+        // arms Record (the desktop arms it, with the bridge's roots already restored), so its folders must be pinned first.
         // A record marker is reached only in song mode, so a switch to song mode during such playback counts too.
         let markers = self.record_markers();
-        let marker_added = self.record_audio && playing && !armed_before && markers.iter().any(|tick| !markers_before.contains(tick));
+        let reach_changed = self.record_audio
+            && playing
+            && !armed_before
+            && self.project.markers != markers_before
+            && (!markers.is_empty() || markers_before.iter().any(|marker| marker.kind == MarkerKind::Record));
         let entered_song = !song_before && self.song_mode && self.record_audio && playing && !armed_before && !markers.is_empty();
         // A change of the range playback loops in, from the user's loop or a loop marker (added, moved or removed),
         // during such playback can bring a record marker into reach (one outside the loop plays once the loop is
         // cleared): it starts a take as a marker the song reaches does. Compared at the tick the command started on.
         let (loop_tick, loop_was) = loop_before;
         let loop_reaches = self.looped(loop_tick) != loop_was && self.record_audio && playing && !armed_before && self.song_mode && !markers.is_empty();
-        let started = started_playback || audio_switched_on || marker_added || entered_song || loop_reaches || (recording && !(audio_before && armed_before));
+        let started = started_playback || audio_switched_on || reach_changed || entered_song || loop_reaches || (recording && !(audio_before && armed_before));
         // Pins last while Record is armed or playback runs (a marker may arm it). Once both have stopped, a
         // take that never came holds nothing, so a later request is not checked against this one's folders.
         if !self.live.armed && !playing && !self.take_open {
             self.record_roots.clear();
         }
-        if !started || (self.read_roots.is_none() && self.write_roots.is_none()) {
+        if !started {
+            return Ok(());
+        }
+        // A take records the folder of the project it starts in, pinned or not: its commit is kept there (`recording::take_dir`).
+        if self.read_roots.is_none() && self.write_roots.is_none() {
+            self.take_dir = self.recordings_dir().ok();
             return Ok(());
         }
         let folders: Vec<std::path::PathBuf> = self.write_roots.as_ref().map(|roots| roots.write().to_vec()).unwrap_or_default();
-        self.pin_record_roots(&folders).inspect_err(|_| {
-            if !playing_before && self.with_renderer(|r| r.playing) {
-                self.with_renderer(|r| r.stop());
-            }
+        // Only the session's flags go back here: the renderer hears the whole state once `run` has restored it.
+        let pinned = self.pin_record_roots(&folders).inspect_err(|_| {
             (self.record_audio, self.live.armed, self.song_mode) = (audio_before, armed_before, song_before);
-            self.sync();
-        })
+        });
+        if pinned.is_ok() {
+            self.take_dir = self.recordings_dir().ok();
+        }
+        pinned
     }
 
     /// Tells the session that a take is open in the desktop (`true`) or has been ended (`false`). An open take's
     /// pinned folders stay until it is committed, so a command that stops it cannot leave it unchecked.
     pub fn set_take_open(&mut self, open: bool) {
         self.take_open = open;
+        if open {
+            self.take_dir = self.recordings_dir().ok();
+        }
     }
 
     /// Why a requested half speed is temporarily inactive, if it is.

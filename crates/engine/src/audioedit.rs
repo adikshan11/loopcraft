@@ -1297,6 +1297,34 @@ mod tests {
         &s.project.channels[i].plugin.sample
     }
 
+    /// A refused step that removes the sampler under an open edit, and restores a record marker during unarmed playback
+    /// with audio recording on, keeps the edit: the renderer hears the state only after the command's rollback has put
+    /// the project back, so the edit is not dropped as stale in between.
+    #[test]
+    fn a_refused_step_keeps_the_audio_edit_it_would_drop() {
+        let (mut s, dir, _) = session("refused-step-keeps-edit");
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        // Three undoable steps: the record marker, the sampler added after it, and the marker's removal.
+        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
+        s.execute("channel.add", &json!({"kind": "sampler", "sample": "vocal.wav"})).unwrap();
+        let edited = s.project.channels.len() - 1;
+        s.execute("marker.remove", &json!({"marker": 0})).unwrap();
+        s.execute("audio.edit", &json!({"channel": edited})).unwrap();
+        s.execute("audio.op", &json!({"channel": edited, "op": "reverse"})).unwrap();
+        assert!(s.editing.work.is_some(), "the edit is open before the step");
+        // Unarmed playback with audio recording on, then confined to folders that do not cover the project.
+        s.record_audio = true;
+        s.execute("transport.play", &json!({})).unwrap();
+        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
+        s.write_roots = Some(craft_mcp::roots::Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        // Two steps back in one command: the marker comes back and the sampler goes.
+        assert!(s.execute("edit.step", &json!({"steps": -2})).is_err(), "the record marker restored is a take outside the write folders");
+        assert!(s.editing.work.is_some(), "the refused step keeps the audio edit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn invalid_effect_background_preserves_the_open_editor() {
         let (mut s, _, i) = session("invalid-background");

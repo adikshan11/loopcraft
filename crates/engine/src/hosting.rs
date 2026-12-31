@@ -251,6 +251,20 @@ pub(crate) fn settle_path(base: Option<&std::path::Path>, path: &str) -> String 
     }
 }
 
+/// The folder the project file at `path` lies in: the base its relative plugin files are settled onto. A bare file name
+/// names no folder, so there is none (the working folder is used), and an empty one is never a base.
+pub(crate) fn base_of(path: Option<&str>) -> Option<std::path::PathBuf> {
+    path.map(std::path::Path::new).and_then(std::path::Path::parent).filter(|folder| !folder.as_os_str().is_empty()).map(std::path::Path::to_path_buf)
+}
+
+/// Settles the installed file of `plugin`, if it has one, as [`settle_path`] does. Every plugin that comes into a session
+/// from outside (a channel or mixer state, a project) goes through here before the session holds it.
+pub(crate) fn settle_plugin(plugin: &mut Plugin, base: Option<&std::path::Path>) {
+    if let Some(hosted) = plugin.hosted.as_mut() {
+        hosted.path = settle_path(base, &hosted.path);
+    }
+}
+
 /// Adds the installed plugin `plugin` names: an instrument as a new channel (selected), an
 /// effect on the mixer track `insert`.
 fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {

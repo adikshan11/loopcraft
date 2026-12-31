@@ -344,6 +344,12 @@ impl Hosts {
                     .and_then(|live| live.live.get(&entry.uid).filter(|(was, _)| *was == identity).map(|(_, shared)| shared.clone()))
             };
             let state = kept.map(|(_, shared)| shared.clone()).or_else(live).and_then(|shared| state_of(&shared)).unwrap_or_else(|| entry.state_bytes());
+            // The loader is given only an absolute file: a bare or relative name would be searched for on the system's library
+            // path. The engine settles every path when it comes in, so this refusal is the last line for a path it missed.
+            if !std::path::Path::new(&entry.path).is_absolute() {
+                hosts.failed.insert(entry.uid, (identity, "its file path is not absolute: the plugin is not loaded".to_string())).map(drop);
+                continue;
+            }
             let loaded = LOADER.get().ok_or_else(|| "this build of LoopCraft does not load installed plugins".to_string());
             match loaded.and_then(|loader| loader.load(entry, &state, rate, MAX_BLOCK)) {
                 Ok(plugin) => {
@@ -463,5 +469,22 @@ fn state_of(shared: &Shared) -> Option<Vec<u8>> {
     match saver {
         Some(read) => read(),
         None => lock(shared).save(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loopcraft_project::{Channel, Hosted, Plugin};
+
+    /// A plugin whose file is a bare name is not handed to the loader: it is refused with the reason, whatever
+    /// loader is installed, so no name reaches the system's library search.
+    #[test]
+    fn a_plugin_whose_file_is_not_absolute_is_never_given_to_the_loader() {
+        let hosted = Hosted { path: "bare-plugin.clap".into(), id: "synth".into(), name: "SYNTH".into(), uid: 7, ..Hosted::default() };
+        let project = Project { channels: vec![Channel { plugin: Plugin::of_hosted(hosted, true), ..Channel::default() }], ..Project::default() };
+        let hosts = Hosts::build(&project, 48000.0, &Hosts::default());
+        assert_eq!(hosts.failure(7), Some("its file path is not absolute: the plugin is not loaded"));
+        assert!(hosts.get(7).is_none(), "nothing is loaded for it");
     }
 }

@@ -810,7 +810,17 @@ impl Session {
     /// Whether a take pinned by a confined request has no folder it may be kept in now (the project moved
     /// or the grants no longer cover it). Its capture is then kept where it was recorded, not discarded.
     pub fn take_folder_refused(&self) -> bool {
-        !self.record_roots.is_empty() && self.recordings_dir().is_err()
+        (!self.record_roots.is_empty() || self.take_dir.is_some()) && self.take_dir().is_err()
+    }
+
+    /// The folder a take is kept in: the folder of the project it started in, which its capture was made beside. The
+    /// open project may have changed since (a bridged open during the take), so the commit does not look at it. The
+    /// folder is checked against the write grants in force now. A take that recorded none uses the open project's.
+    pub(crate) fn take_dir(&self) -> Result<PathBuf> {
+        match &self.take_dir {
+            Some(dir) => self.check_record_write(dir).map(|()| dir.clone()),
+            None => self.recordings_dir(),
+        }
     }
 
     /// Checks `path` for writing against every write-root set in force: each set pinned by a
@@ -875,6 +885,8 @@ impl Session {
         kept
     }
 
+    /// Keeps a take as the audio of the project: the passes of it are cut, the latency and the punch applied, and each kept pass
+    /// is written as a file into the take's folder ([`Session::take_dir`]), or into the capture's own file when no folder is left.
     fn commit_take_from(&mut self, mut audio: AudioBuffer, start_tick: u32, take: &Take, capture: Option<&mut TakeFile>) -> Result<Value> {
         if audio.frames() == 0 || audio.sample_rate == 0 {
             return Err(Error::BadParam("the take is empty: nothing was recorded".into()));
@@ -934,7 +946,7 @@ impl Session {
                 0 => Err("the WAV file could not be made: no frame of the take is left at the rate it is kept at".to_string()),
                 _ => try_encode_wav(&kept, format).map_err(|e| format!("the WAV file could not be made: {e}")),
             };
-            match wav.map(|wav| self.keep_bytes(&wav, named)) {
+            match wav.map(|wav| self.take_dir().and_then(|dir| self.keep_bytes_in(&dir, &wav, named))) {
                 Ok(Ok(path)) => kept_passes.push(Kept { start: pass.start, audio: Some(kept), path: Some(path), part: None }),
                 Ok(Err(Error::Io(e))) | Err(e) => {
                     // (Kept in its capture, every pass is: nothing more need be written.)
@@ -1042,7 +1054,7 @@ impl Session {
         if parts.is_empty() {
             return Err("nothing of the take is in it".into());
         }
-        let to = self.recordings_dir().and_then(|dir| Self::free_file(&dir, name)).unwrap_or_else(|_| capture.path().to_path_buf());
+        let to = self.take_dir().and_then(|dir| Self::free_file(&dir, name)).unwrap_or_else(|_| capture.path().to_path_buf());
         let at = capture.play_as_recorded(&to).map_err(|e| format!("{}: {e}", capture.path().display()))?;
         let path = at.to_str().map(str::to_string).ok_or_else(|| format!("{}: the path is not valid Unicode", at.display()))?;
         let unread = |e: String| format!("{path}: {e}");
@@ -1099,8 +1111,13 @@ impl Session {
     /// Writes `bytes` as a new file in the recordings folder, as [`Session::keep_wav`] does.
     fn keep_bytes(&self, bytes: &[u8], name: impl Fn(u32) -> String) -> Result<String> {
         let dir = self.recordings_dir()?;
+        self.keep_bytes_in(&dir, bytes, name)
+    }
+
+    /// Writes `bytes` as a new file in `dir` (checked against the write grants in force), as [`Session::keep_bytes`] does.
+    fn keep_bytes_in(&self, dir: &Path, bytes: &[u8], name: impl Fn(u32) -> String) -> Result<String> {
         let io = |at: &Path, e: std::io::Error| Error::Io(format!("{}: {e}", at.display()));
-        std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
+        std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
         // Made new, never opened over a file another session made under the same name meanwhile:
         // then the next free name is taken, and only a file made here is ever removed.
         let mut made = Err(Error::Io(format!("{}: no free file name", dir.display())));
@@ -1416,7 +1433,7 @@ mod tests {
     /// was recorded, not committed under the opened project. Each stop comes first: with `disarm_on_stop` the stop
     /// turns Record off, and the pins must still hold until the desktop ends the take.
     #[test]
-    fn a_bridged_open_during_a_take_keeps_it_refused_at_its_folder() {
+    fn a_bridged_open_during_a_take_keeps_it_in_its_folder() {
         for disarm in [false, true] {
             let (mut s, dir) = session(if disarm { "open-during-take-disarm" } else { "open-during-take" });
             crate::scope::isolate();
@@ -1436,10 +1453,65 @@ mod tests {
             assert_eq!(!s.live.armed, disarm, "the stop turns Record off only with disarm_on_stop");
             s.execute("file.open", &json!({"path": elsewhere.to_str().unwrap()})).unwrap();
             assert!(!s.record_roots.is_empty(), "the pins hold while the take is open (disarm {disarm})");
-            assert!(s.take_folder_refused(), "the take has no folder in the opened project (disarm {disarm})");
+            assert!(!s.take_folder_refused(), "the take is kept in the folder it started in, not the opened project's (disarm {disarm})");
+            assert_eq!(s.take_dir().unwrap(), inside.join("recordings"), "the take's folder is the one it started in (disarm {disarm})");
             s.set_take_open(false);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Removing a Stop (end) marker during unarmed song playback lets a record marker beyond it be reached, so the removal
+    /// starts a take: refused where the write folders do not cover it, and the markers stay.
+    #[test]
+    fn a_stop_marker_removal_that_reaches_a_record_marker_is_a_take_start() {
+        let (mut s, dir) = session("stop-marker-reaches");
+        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
+        s.execute("marker.add", &json!({"kind": "end", "tick": 240})).unwrap();
+        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
+        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
+        s.execute("transport.play", &json!({})).unwrap();
+        s.record_audio = true;
+        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        let end = s.project.markers.iter().position(|m| m.kind == loopcraft_project::MarkerKind::End).unwrap();
+        assert!(
+            s.execute("marker.remove", &json!({"marker": end})).is_err(),
+            "the record marker the removed Stop marker let playback reach is a take outside the write folders"
+        );
+        assert_eq!(s.project.markers.len(), 2, "the refused removal keeps the Stop marker");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A take the desktop starts with no pinned folders is kept in the folder of the project it started in. A bridged
+    /// request that opens another project during the take (under grants for that folder only) does not move the commit.
+    #[test]
+    fn a_desktop_take_is_kept_in_the_project_it_started_in() {
+        let (mut s, dir) = session("take-kept-in-its-project");
+        crate::scope::isolate();
+        let (project, other) = (dir.join("project"), dir.join("other"));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        s.path = Some(project.join("song.loopproj").to_str().unwrap().to_string());
+        s.record_audio = true;
+        s.live.armed = true;
+        // The desktop starts the take: nothing is pinned, and no grants come with it.
+        s.set_take_open(true);
+        assert!(s.record_roots.is_empty(), "a desktop take pins nothing");
+        let elsewhere = other.join("b.loopproj");
+        Session::default().execute("file.saveAs", &json!({"path": elsewhere.to_str().unwrap()})).unwrap();
+        // The bridged request opens the other project under grants for its folder only.
+        s.read_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&other), std::slice::from_ref(&other)).unwrap());
+        s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&other), std::slice::from_ref(&other)).unwrap());
+        s.execute("file.open", &json!({"path": elsewhere.to_str().unwrap()})).unwrap();
+        // The bridge restores the desktop's own grants, which are none.
+        s.read_roots = None;
+        s.write_roots = None;
+        s.commit_take(sine(4800), 0, &Take::default()).unwrap();
+        let sample = s.project.channels.last().unwrap().plugin.sample.clone();
+        assert!(Path::new(&sample).starts_with(project.join("recordings")), "the take is kept beside the project it started in, not the opened one: {sample}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Each confined request's take keeps its own folders: a later request that pins a wider folder does
