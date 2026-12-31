@@ -99,6 +99,7 @@ pub(crate) struct Regions {
 }
 
 impl Regions {
+    /// The regions once `step` is applied: a step that moved audio drops the loop, and a crossfade sets a new one.
     fn after(mut self, step: &Step) -> Self {
         if step.moved {
             self.moved = true;

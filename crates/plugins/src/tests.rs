@@ -425,14 +425,14 @@ unsafe extern "C" fn factory(id: *const c_char) -> *const c_void {
 static ENTRY: clap_plugin_entry = clap_plugin_entry { clap_version: CLAP_VERSION, init: Some(init), deinit: Some(deinit), get_factory: Some(factory) };
 
 /// The stand-ins as the file `stand.clap`, kept loaded by the returned handle.
-/// The stand-in's file, absolute as every plugin the host is given must be: the host never searches for a bare or relative
-/// name. The library is remembered under this path, and loads of it name the same path.
-/// The stand-in's path as text. The library is registered under it and the project names it: both take this one
-/// string, so a temporary folder whose name is not UTF-8 cannot make the two differ.
+/// The stand-in's file as text, absolute as every plugin the host is given must be: the host never searches for a bare or
+/// relative name. The library is remembered under this path, and loads of it name the same path: both take this one string,
+/// so a temporary folder whose name is not UTF-8 cannot make the two differ.
 fn stand_string() -> String {
     std::env::temp_dir().join("stand.clap").to_string_lossy().into_owned()
 }
 
+/// The stand-in's file as a path (see [`stand_string`]).
 fn stand_path() -> std::path::PathBuf {
     std::path::PathBuf::from(stand_string())
 }

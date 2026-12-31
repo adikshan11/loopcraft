@@ -936,6 +936,7 @@ fn stems_export_one_file_per_sounding_channel() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Each change is named in the history, and the edit history lists what undo and redo can walk.
 #[test]
 fn history_is_labelled_and_can_be_walked() {
     let mut s = Session::default();
