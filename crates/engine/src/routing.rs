@@ -1537,13 +1537,19 @@ mod tests {
         let loaded = s.execute("mixer.loadState", &json!({"insert": 1, "path": path.to_str().unwrap()}));
         assert!(loaded.is_ok(), "a confined mixer load inside the read roots succeeds: {loaded:?}");
         assert_eq!(s.project.mixer[1].effects.len(), 1, "the effect is on the track");
+        // The loaded effect gets a uid of its own: the saved one is cleared as it is loaded. The wait follows the uid
+        // the session assigned, read from the track.
+        let hosted = s.project.mixer[1].effects[0].plugin.hosted.clone();
+        assert_eq!(hosted.as_ref().map(|h| h.path.as_str()), dir.join("knobs.clap").to_str(), "loaded from the expected path");
+        let uid = hosted.map_or(0, |h| h.uid);
+        assert_ne!(uid, 0, "the loaded effect has a uid of its own");
         for _ in 0..500 {
-            if s.with_renderer(|r| r.hosts().get(9411).is_some()) {
+            if s.with_renderer(|r| r.hosts().get(uid).is_some()) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(s.with_renderer(|r| r.hosts().get(9411).is_some()), "the installed effect comes up in the renderer");
+        assert!(s.with_renderer(|r| r.hosts().get(uid).is_some()), "the installed effect comes up in the renderer");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

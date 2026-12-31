@@ -137,13 +137,19 @@ mod tests {
         s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
         let loaded = s.execute("channel.loadState", &json!({"channel": s.channel, "path": path.to_str().unwrap()}));
         assert!(loaded.is_ok(), "a confined load inside the read roots succeeds: {loaded:?}");
+        // The loaded state gets a uid of its own: the saved one is cleared as it is adopted (`adopt`). The plugin is
+        // read from the session's project, so the wait follows the uid the session assigned.
+        let hosted = s.project.channels[s.channel].plugin.hosted.clone();
+        assert_eq!(hosted.as_ref().map(|h| h.path.as_str()), dir.join("knobs.clap").to_str(), "loaded from the expected path");
+        let uid = hosted.map_or(0, |h| h.uid);
+        assert_ne!(uid, 0, "the loaded plugin has a uid of its own");
         for _ in 0..500 {
-            if s.with_renderer(|r| r.hosts().get(9410).is_some()) {
+            if s.with_renderer(|r| r.hosts().get(uid).is_some()) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(s.with_renderer(|r| r.hosts().get(9410).is_some()), "the installed plugin comes up in the renderer");
+        assert!(s.with_renderer(|r| r.hosts().get(uid).is_some()), "the installed plugin comes up in the renderer");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
