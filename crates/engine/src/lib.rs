@@ -727,7 +727,7 @@ impl Session {
             self.heard_plugin(&mut heard, &played);
             heard != *plugin
         };
-        if !self.project.plugins().any(|plugin| changed(plugin)) {
+        if !self.project.plugins().any(changed) {
             return self.project.clone();
         }
         let mut heard = (*self.project).clone();
