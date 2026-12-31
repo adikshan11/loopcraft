@@ -945,6 +945,7 @@ struct LiveKey {
 }
 
 impl Renderer {
+    /// A renderer of `project` at `sample_rate`, playing from the start with the samples of `bank`.
     pub fn new(project: Arc<Project>, bank: Arc<SampleBank>, sample_rate: f32) -> Self {
         // Build the wavetables here, on the caller's thread, rather than on the first note in the audio callback.
         let _ = wavetable::level(0, 0.0);
@@ -1207,6 +1208,7 @@ impl Renderer {
         self.jump.is_some()
     }
 
+    /// Moves the song position to `tick` (clamped to zero), releasing the notes that sound and counting the seek.
     pub fn seek(&mut self, tick: f64) {
         self.seeks += 1;
         self.move_playhead(self.pos, tick.max(0.0), false);
