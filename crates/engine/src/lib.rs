@@ -1480,7 +1480,11 @@ impl Session {
             && self.records_audio()
             && let Some(folders) = self.marker_grants.take()
         {
-            self.take_grants = Some(folders);
+            // Never wider than the take's folders now: a confined command since the arm may have narrowed them.
+            match narrowed(self.take_grants.as_ref(), &folders) {
+                Ok(narrow) => self.take_grants = Some(narrow),
+                Err(e) => result = Err(e),
+            }
         }
         if !self.live.armed {
             self.marker_grants = None;

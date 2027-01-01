@@ -553,7 +553,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             }
             s.sync();
             // A jump the script queued stays queued as it was before it ran: the playhead goes to the same line.
-            s.with_renderer(|r| r.set_jump_target(jump));
+            // Only while its line is still ahead: playback that passed the line already made the jump.
+            s.with_renderer(|r| {
+                let ahead = jump.filter(|(line, _)| *line > r.pos_ticks());
+                r.set_jump_target(ahead);
+            });
             return Err(failed(s, fault));
         }
     };

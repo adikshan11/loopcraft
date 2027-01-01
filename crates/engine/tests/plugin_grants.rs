@@ -411,6 +411,8 @@ fn a_render_names_a_left_out_instrument_that_held_notes(folders: &Folders) {
     run(&mut user, "note.add", json!({"channel": row, "key": 60, "start": 0, "len": 96}));
     let song = folders.read.join("noted.loopproj");
     run(&mut user, "file.save", json!({"path": song}));
+    // The user's own loads are settled and drained first: the records are shared, and only the agent's count here.
+    _ = loads(&user, &folders.far);
 
     let mut s = Session::default();
     s.hold_to(folders.agent());
