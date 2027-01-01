@@ -7,7 +7,7 @@ use craft_mcp::roots::Roots;
 use loopcraft_dsp::AudioBuffer;
 use serde_json::{Value, json};
 
-use crate::{Reach, Session, autosave};
+use crate::{Session, autosave};
 
 /// Every file in `dir`, with what is in it.
 fn contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
@@ -1363,8 +1363,7 @@ fn a_replaced_project_starts_its_takes_free_of_the_old_folders() {
     let dir = autosave::data_dir().unwrap();
     let inside = dir.join("inside");
     std::fs::create_dir_all(&inside).unwrap();
-    let mut s = Session::default();
-    s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_owned());
+    let mut s = Session { path: Some(inside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
     s.hold_to(Some(Roots::new(std::slice::from_ref(&inside), std::slice::from_ref(&inside)).unwrap()));
     run(&mut s, "transport.seek", json!({"tick": 0}));
     s.hold_to(None);
