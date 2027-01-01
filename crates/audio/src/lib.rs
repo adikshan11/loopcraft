@@ -1315,12 +1315,6 @@ impl Renderer {
         self.wraps
     }
 
-    /// The loop the renderer plays round, as the last command installed it (`None` for no loop). The audio block never
-    /// changes it, so a command that changes what playback loops over shows as a change here.
-    pub fn loop_range(&self) -> Option<(f64, f64)> {
-        self.loop_range
-    }
-
     /// The jump queued for its line and not yet made, as (the line, where it goes): a new jump queued while one waits
     /// replaces it.
     pub fn jump_target(&self) -> Option<(f64, f64)> {

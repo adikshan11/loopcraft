@@ -1411,3 +1411,69 @@ fn a_narrowing_refuses_a_granted_folder_that_became_a_link() {
     std::os::unix::fs::symlink(&outside, &sub).unwrap();
     assert!(crate::narrowed(Some(&held), &granted).is_err(), "the link is not followed to the folder it points to");
 }
+
+/// Playback that a jump moves on, with no command, changes the loop the next command's sync installs. That is playback's
+/// own move, not a command's: an unrelated confined command that runs while playback plays on does not narrow the take.
+#[test]
+fn a_loop_the_block_moved_the_playhead_into_does_not_narrow_a_take() {
+    let dir = autosave::data_dir().unwrap();
+    let (inside, other) = (dir.join("inside"), dir.join("other"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = Session { path: Some(inside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    run(&mut s, "marker.add", json!({"tick": 1920, "kind": "end"}));
+    run(&mut s, "marker.add", json!({"tick": 100, "kind": "jump", "to": 600}));
+    run(&mut s, "marker.add", json!({"tick": 480, "kind": "loop"}));
+    run(&mut s, "marker.add", json!({"tick": 1440, "kind": "loop"}));
+    run(&mut s, "transport.mode", json!({"mode": "song"}));
+    // A confined seek under `other` narrows the take to the folders both cover.
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+    run(&mut s, "transport.seek", json!({"tick": 0}));
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    run(&mut s, "transport.play", json!({}));
+    s.hold_to(None);
+    // The block plays past the jump at tick 100 and on to tick 600. No command asks for it.
+    let mut block = [0.0f32; 2 * 333];
+    s.with_renderer(|r| {
+        let mut blocks = 0;
+        while r.playing && r.pos_ticks() < 600.0 && blocks < 4000 {
+            r.render(&mut block);
+            blocks += 1;
+        }
+    });
+    assert!(s.with_renderer(|r| r.pos_ticks()) >= 600.0, "playback passed the jump");
+    let before = s.take_grants.as_ref().map(|held| held.write().to_vec());
+    assert!(before.as_ref().is_some_and(|held| !held.is_empty()), "{before:?}");
+    // An unrelated confined command under no folders at all: if it narrowed the take, the take would hold nothing.
+    s.hold_to(Some(Roots::default()));
+    run(&mut s, "mixer.set", json!({"insert": 1, "name": "Kept"}));
+    s.hold_to(None);
+    let after = s.take_grants.as_ref().map(|held| held.write().to_vec());
+    assert_eq!(after, before, "a command that changes nothing playback reaches does not narrow the take");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A take is committed under the folders it began under, narrowed by any command that narrowed the takes while it was
+/// open. Disarming Record does not lift that narrowing while the take is open, and ending the take does.
+#[test]
+fn a_take_commits_under_the_narrowing_made_while_it_was_open() {
+    let dir = autosave::data_dir().unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let wide = Roots::new(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+    let mut s = Session::default();
+    s.take_grants = Some(wide.clone());
+    s.live.armed = true;
+    s.set_take_open(true);
+    // A confined command narrows the take while it is open, and Record is then disarmed.
+    s.take_grants = Some(Roots::default());
+    s.live.armed = false;
+    assert!(s.take_held_to(Some(&wide)).is_some_and(|held| held.write().is_empty()), "the commit keeps the narrowing");
+    // With no narrowing, the take commits under the folders it began under.
+    s.take_grants = Some(wide.clone());
+    assert!(s.take_held_to(Some(&wide)).is_some_and(|held| !held.write().is_empty()), "the commit keeps what it began with");
+    // Once the take is over, the folders go with it.
+    s.set_take_open(false);
+    assert!(s.take_grants.is_none(), "the folders go with the take once it is over");
+    assert!(s.take_held_to(Some(&wide)).is_some_and(|held| !held.write().is_empty()), "a later take begins under its own folders");
+}

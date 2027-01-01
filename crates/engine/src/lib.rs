@@ -462,9 +462,6 @@ struct Reach {
     markers: Vec<Marker>,
     song_len: Tick,
     loop_range: Option<(u32, u32)>,
-    /// The loop the renderer plays round as the last command installed it: a command's sync picks one from the playhead,
-    /// so a playback jump between two commands can change it with `loop_range` unchanged.
-    installed_loop: Option<(f64, f64)>,
     playing: bool,
     song_mode: bool,
     record_audio: bool,
@@ -485,7 +482,6 @@ impl Reach {
         self.markers != before.markers
             || self.song_len != before.song_len
             || self.loop_range != before.loop_range
-            || self.installed_loop != before.installed_loop
             || self.song_mode != before.song_mode
             || self.record_audio != before.record_audio
             || self.command_moves != before.command_moves
@@ -1250,9 +1246,14 @@ impl Session {
     }
 
     /// Tells the session whether the desktop has a take open, whose capture is still to be committed to the project it
-    /// started in. A confined session refuses to replace the project meanwhile.
+    /// started in. A confined session refuses to replace the project meanwhile. Once the take is over with Record
+    /// disarmed, the folders it was held to go with it.
     pub fn set_take_open(&mut self, open: bool) {
-        self.take_open = open;
+        let was_open = std::mem::replace(&mut self.take_open, open);
+        // A take that was open and is now over, with Record disarmed, lets its folders go.
+        if was_open && !open && !self.live.armed {
+            self.take_grants = None;
+        }
     }
 
     /// Whether the desktop has a take open (see [`Self::set_take_open`]).
@@ -1471,12 +1472,11 @@ impl Session {
 
     /// What playback can reach now (see [`Reach`]).
     fn reach(&self) -> Reach {
-        let (playing, command_moves, performing, installed_loop) = self.with_renderer(|r| (r.playing, r.command_moves(), r.performing(), r.loop_range()));
+        let (playing, command_moves, performing) = self.with_renderer(|r| (r.playing, r.command_moves(), r.performing()));
         Reach {
             markers: self.project.markers.clone(),
             song_len: self.project.song_len(),
             loop_range: self.loop_range,
-            installed_loop,
             playing,
             song_mode: self.song_mode,
             record_audio: self.record_audio,
@@ -1495,6 +1495,15 @@ impl Session {
     /// The grants for a take that begins now: those of the command that has it recorded.
     pub(crate) fn recording_grants(&self) -> Option<&Roots> {
         if self.records_audio() { &self.take_grants } else { &self.grants }.as_ref()
+    }
+
+    /// The grants a take is committed under: those it began under (`begun`), narrowed by every command that narrowed the
+    /// takes while the take was open. Fails closed: a narrowing that cannot be made leaves the take nothing.
+    pub(crate) fn take_held_to(&self, begun: Option<&Roots>) -> Option<Roots> {
+        match &self.take_grants {
+            Some(now) => Some(narrowed(begun, now).unwrap_or_default()),
+            None => begun.cloned(),
+        }
     }
 
     /// An error where [`Self::hold_to`] leaves recovery copies to the user.
@@ -1523,8 +1532,9 @@ impl Session {
         let reach = self.reach();
         let result = self.run(id, params);
         let now = self.reach();
-        // Disarming Record ends the take: the folders it was held to go with it. A pause or a seek keeps them.
-        if armed && !self.live.armed {
+        // Disarming Record ends the take's folders: the folders it was held to go with it. A pause or a seek keeps them.
+        // An open desktop take keeps them too, since its commit writes under them (see `take_held_to`).
+        if armed && !self.live.armed && !self.take_open {
             self.take_grants = None;
         }
         if !recorded && self.recording_plan().is_some_and(|plan_now| Some(plan_now) != plan) {

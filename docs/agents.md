@@ -54,7 +54,8 @@ in `recordings/` beside it. These are held to the roots like the files you name:
   folders of the confined command that started playback or changed what playback reaches (the markers, the
   loop, song mode, the jump quantization, a seek or a queued jump, also while paused), and each later confined
   command only narrows them. A command that is not confined begins a take with those folders still in force.
-  The folders end when Record is disarmed, so a pause does not end them. A marker arm of Record with audio off
+  The folders end when Record is disarmed, so a pause does not end them; an open take keeps them until it is
+  committed or let go, even after Record is disarmed. A marker arm of Record with audio off
   keeps its folders for the take that audio starts later, even when audio is then enabled by a command that
   is not confined.
 

@@ -2196,4 +2196,20 @@ mod tests {
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }
+
+    /// A pattern render that leaves out an installed instrument says so in what it returns, with the audio it makes:
+    /// the instrument's channel is silent in that audio.
+    #[test]
+    fn a_pattern_render_says_which_instrument_it_left_out() {
+        let dir = temp("pattern-warning");
+        // The demo song plays its notes, so the render is audible: the new-project template's pattern is empty.
+        let mut s = Session::default();
+        run(&mut s, "file.openDemo", json!({}));
+        lead(&mut s, true);
+        s.path = Some(dir.join("song.loopproj").to_str().unwrap().to_owned());
+        let out = s.execute("pattern.render", &json!({"pattern": 0})).unwrap();
+        let warnings: Vec<String> = out["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
+        assert!(warnings.iter().any(|w| w.contains("Lead") && w.contains("Surge XT")), "{out}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

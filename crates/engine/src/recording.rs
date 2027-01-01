@@ -826,12 +826,19 @@ impl Session {
         self.may_write(&dir).map(|()| dir)
     }
 
-    /// Where a take is kept: the recordings folder, or beside its capture when that folder is another
-    /// by now and not in the write roots the take was begun under.
+    /// Where a take is kept: the recordings folder, or beside its capture when the recordings folder is not in the write
+    /// roots the take is held to now (the ones it began under, narrowed since). Beside the capture, the folder must be
+    /// in them too.
     fn take_dir(&self, capture: Option<&TakeFile>) -> Result<PathBuf> {
-        let dir = self.recordings_dir();
-        let begun_in = capture.filter(|capture| dir.as_ref().is_ok_and(|dir| crate::granted(capture.grants.as_ref(), dir, Access::Write).is_err()));
-        begun_in.and_then(|capture| capture.path.parent()).map_or(dir, |dir| Ok(dir.to_path_buf()))
+        let dir = self.recordings_dir()?;
+        if crate::granted(self.grants(), &dir, Access::Write).is_ok() {
+            return Ok(dir);
+        }
+        let Some(beside) = capture.and_then(|capture| capture.path.parent()) else { return Ok(dir) };
+        // Refused as an Io error, so the desktop keeps the capture where it was recorded and says where (it drops any other
+        // error's take): a take is never lost to a folder a confined command narrowed out.
+        crate::granted(self.grants(), beside, Access::Write).map_err(|e| Error::Io(format!("{}: {e}", beside.display())))?;
+        Ok(beside.to_path_buf())
     }
 
     /// Keeps a recorded take that capture began at `start_tick`: cuts the latency it is handed
@@ -849,8 +856,9 @@ impl Session {
     /// recorded instead, each pass the part of it the pass is, and keeps it. None of its audio is
     /// written, so nothing the disk refuses can cost the take; the result's `notice` says so.
     pub fn commit_captured_take(&mut self, audio: AudioBuffer, start_tick: u32, take: &Take, capture: &mut TakeFile) -> Result<Value> {
-        // (Whoever's command runs as it ends, the take is kept as it was begun.)
-        self.held_to(capture.grants.clone(), |s| s.commit_take_from(audio, start_tick, take, Some(capture)))
+        // (Whoever's command runs as it ends, the take is kept as it was begun, and narrowed by any command since.)
+        let grants = self.take_held_to(capture.grants.as_ref());
+        self.held_to(grants, |s| s.commit_take_from(audio, start_tick, take, Some(capture)))
     }
 
     fn commit_take_from(&mut self, mut audio: AudioBuffer, start_tick: u32, take: &Take, capture: Option<&mut TakeFile>) -> Result<Value> {
@@ -1141,6 +1149,25 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("loopcraft-recording-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         (Session { path: Some(dir.join("song.loopproj").to_str().unwrap().to_string()), ..Session::default() }, dir)
+    }
+
+    /// A take kept beside its capture is kept only in folders the take is still held to: once the recordings folder is
+    /// narrowed out, and the capture's folder too, nothing is kept.
+    #[test]
+    fn a_take_is_kept_beside_its_capture_only_in_folders_it_is_still_held_to() {
+        let (mut s, dir) = session("narrowed-take-dir");
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let capture = TakeFile::new(other.join("Unfinished take 1.wav"), 60.0);
+        let begun = Roots::new(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+        let only_other = Roots::new(std::slice::from_ref(&other), std::slice::from_ref(&other)).unwrap();
+        s.hold_to(Some(begun));
+        assert_eq!(s.take_dir(Some(&capture)).unwrap(), dir.join("recordings"), "the recordings folder is held");
+        s.hold_to(Some(only_other));
+        assert_eq!(s.take_dir(Some(&capture)).unwrap(), other, "beside the capture, where the take is still held");
+        s.hold_to(Some(Roots::default()));
+        assert!(s.take_dir(Some(&capture)).is_err(), "no folder is held: nothing is kept");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn sine(frames: usize) -> AudioBuffer {
