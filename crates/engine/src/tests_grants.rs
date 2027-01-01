@@ -1263,3 +1263,19 @@ fn a_confined_command_that_changes_what_playback_reaches_narrows_the_take() {
     assert!(refused, "the take is held to what both commands covered");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The audio callback stops playback at a stop marker and clears a landed jump between two snapshots. That is not a change a
+/// command made, so it narrows no take. A command that starts playback, moves the loop, or queues a jump does narrow.
+#[test]
+fn only_a_command_change_to_what_playback_reaches_counts_as_a_change() {
+    let base =
+        Reach { markers: Vec::new(), song_len: 0, loop_range: None, playing: true, song_mode: false, record_audio: false, seeks: 0, jump: Some((1.0, 2.0)) };
+    let stopped_by_callback = Reach { playing: false, jump: None, ..base.clone() };
+    assert!(!stopped_by_callback.changed_by_command(&base), "a stop or a landed jump is not a command change");
+    let looped = Reach { loop_range: Some((0, 960)), ..base.clone() };
+    assert!(looped.changed_by_command(&base), "a command that moves the loop narrows");
+    let queued = Reach { jump: Some((3.0, 4.0)), ..base.clone() };
+    assert!(queued.changed_by_command(&base), "a newly queued jump narrows");
+    let started = Reach { playing: false, ..base.clone() };
+    assert!(Reach { playing: true, ..started.clone() }.changed_by_command(&started), "starting playback narrows");
+}

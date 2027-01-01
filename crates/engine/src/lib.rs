@@ -460,6 +460,23 @@ struct Reach {
     jump: Option<(f64, f64)>,
 }
 
+impl Reach {
+    /// Whether `self`, read after a command, differs from `before` in a way only a command makes. The audio callback
+    /// plays the song on its own: it stops playback at a stop marker and clears a queued jump once it lands, but it never
+    /// starts playback, seeks or queues a jump. So a stop or a landed jump between the two snapshots is not a change of
+    /// reach, and a command that changed nothing else does not narrow the pending takes.
+    fn changed_by_command(&self, before: &Reach) -> bool {
+        self.markers != before.markers
+            || self.song_len != before.song_len
+            || self.loop_range != before.loop_range
+            || self.song_mode != before.song_mode
+            || self.record_audio != before.record_audio
+            || self.seeks != before.seeks
+            || (!before.playing && self.playing)
+            || (self.jump.is_some() && self.jump != before.jump)
+    }
+}
+
 /// The folders both lists cover: a folder of one that lies inside a folder of the other is kept, so a parent and its
 /// subfolder cover the subfolder.
 fn overlap(held: &[std::path::PathBuf], granted: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
@@ -1434,9 +1451,10 @@ impl Session {
             self.marker_grants = None;
         }
         // A confined command that changes what playback reaches while it plays narrows the takes it may start later.
+        let now = self.reach();
         if let Some(grants) = self.grants.clone()
-            && self.reach() != reach
-            && self.with_renderer(|r| r.playing)
+            && (reach.playing || now.playing)
+            && now.changed_by_command(&reach)
         {
             match narrowed(self.take_grants.as_ref(), &grants) {
                 Ok(narrow) => self.take_grants = Some(narrow),
