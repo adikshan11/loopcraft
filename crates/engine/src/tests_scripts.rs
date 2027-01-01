@@ -398,3 +398,17 @@ fn a_script_that_undoes_starts_new_steps_after_an_earlier_drag() {
     command(&mut s, "edit.undo", json!({}));
     assert_eq!(s.project.tempo, first);
 }
+
+/// A failed script puts back the jump that was queued before it ran: the one it queued is dropped with the rest.
+#[test]
+fn a_failed_script_puts_back_the_jump_that_was_queued() {
+    let mut s = Session::default();
+    command(&mut s, "playlist.quantizeJumps", json!({"value": "bar"}));
+    command(&mut s, "transport.mode", json!({"mode": "song"}));
+    command(&mut s, "transport.play", json!({}));
+    command(&mut s, "transport.seek", json!({"tick": 1600}));
+    let queued = s.with_renderer(|r| r.jump_target());
+    assert!(queued.is_some_and(|(_, to)| to == 1600.0), "the seek waits for its line: {queued:?}");
+    fails(&mut s, "transport.seek {\"tick\": 2400}\nchannel.select {\"channel\": 99}");
+    assert_eq!(s.with_renderer(|r| r.jump_target()), queued, "the refused script left its own jump queued");
+}

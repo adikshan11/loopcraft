@@ -510,6 +510,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let (before, selected, undo, redo) = (s.project.clone(), (s.pattern, s.channel, s.insert), s.undo.clone(), s.redo.clone());
     let (pattern_ids, bank) = (s.pattern_ids.clone(), s.bank.clone());
     let (program, pending) = (s.controllers.program, s.controllers.outbox.len());
+    let jump = s.with_renderer(|r| r.jump_target());
     let (armed, track_edits, mixer_edits) = (s.view.arrange.armed, s.track_edits, s.mixer_edits);
     let (path, dirty, stepped) = (s.path.clone(), s.dirty, s.scripts.stepped);
     let vars = s.scripts.vars.clone();
@@ -549,6 +550,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 s.mixer_edits = s.mixer_edits.wrapping_add(1);
             }
             s.sync();
+            // A jump the script queued stays queued as it was before it ran: the playhead goes to the same line.
+            s.with_renderer(|r| r.set_jump_target(jump));
             return Err(failed(s, fault));
         }
     };

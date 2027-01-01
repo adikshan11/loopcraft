@@ -1248,6 +1248,11 @@ impl Renderer {
         self.jump
     }
 
+    /// Puts back the jump [`Renderer::jump_target`] reported, as it was (a command that failed queued or dropped it).
+    pub fn set_jump_target(&mut self, jump: Option<(f64, f64)>) {
+        self.jump = jump;
+    }
+
     pub fn play(&mut self) {
         self.recording_start = self.recording.then_some(self.pos);
         self.stopped_at = None;
