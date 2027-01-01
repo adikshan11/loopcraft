@@ -406,6 +406,8 @@ fn a_failed_script_puts_back_the_jump_that_was_queued() {
     let mut s = Session::default();
     command(&mut s, "playlist.quantizeJumps", json!({"value": "bar"}));
     command(&mut s, "transport.mode", json!({"mode": "song"}));
+    // Off the bar line first: at tick 0 the next line is 0 itself, so a seek there moves at once and queues nothing.
+    command(&mut s, "transport.seek", json!({"tick": 100}));
     command(&mut s, "transport.play", json!({}));
     command(&mut s, "transport.seek", json!({"tick": 1600}));
     let queued = s.with_renderer(|r| r.jump_target());
