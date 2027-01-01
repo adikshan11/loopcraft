@@ -1155,31 +1155,8 @@ fn the_file_manager_shows_only_what_is_in_a_folder_in_the_read_root() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A confined save over a project writes its backup only into a backup folder inside both its read and write folders:
-/// a backup folder outside the write folders gets no copy, and the save says what to change.
-#[test]
-fn a_backup_folder_outside_the_write_folders_gets_no_copy_and_names_the_remedy() {
-    crate::scope::isolate();
-    let dir = std::env::temp_dir().join(format!("loopcraft-backup-write-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let (grant, elsewhere) = (dir.join("grant"), dir.join("elsewhere"));
-    std::fs::create_dir_all(&grant).unwrap();
-    std::fs::create_dir_all(&elsewhere).unwrap();
-    let existing = grant.join("song.loopproj");
-    std::fs::write(&existing, b"{}").unwrap();
-    run(&mut Session::default(), "options.set", json!({"backup_folder": elsewhere.to_str().unwrap()}));
-    let roots = Roots::required(std::slice::from_ref(&grant), std::slice::from_ref(&grant)).unwrap();
-    let mut s = Session::default();
-    s.hold_to(Some(roots));
-    let saved = run(&mut s, "file.save", json!({"path": existing.to_str().unwrap()}));
-    let warning = saved["warning"].as_str().unwrap_or_default();
-    assert!(saved["backup"].is_null(), "{saved}");
-    assert!(warning.contains("options.set") && warning.contains("inside both"), "{saved}");
-    assert!(contents(&elsewhere).is_empty(), "no backup is written outside the write folders");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A project outside the read folders gets no backup, and the warning does not send the agent to the backup folder.
+/// A project outside the read folders gets no backup while the backup folder is inside the folders, and the warning names
+/// the save-as remedy and does not send the agent to the backup folder.
 #[test]
 fn a_project_outside_the_read_folders_gets_no_backup_without_a_backup_folder_remedy() {
     crate::scope::isolate();
@@ -1190,12 +1167,13 @@ fn a_project_outside_the_read_folders_gets_no_backup_without_a_backup_folder_rem
     std::fs::create_dir_all(&elsewhere).unwrap();
     let existing = elsewhere.join("song.loopproj");
     std::fs::write(&existing, b"{}").unwrap();
-    let roots = Roots::required(std::slice::from_ref(&grant), std::slice::from_ref(&grant)).unwrap();
+    run(&mut Session::default(), "options.set", json!({"backup_folder": grant.to_str().unwrap(), "backups_keep": 5}));
+    let roots = Roots::required(std::slice::from_ref(&grant), &[grant.clone(), elsewhere.clone()]).unwrap();
     let mut s = Session::default();
     s.hold_to(Some(roots));
     let saved = run(&mut s, "file.save", json!({"path": existing.to_str().unwrap()}));
     let warning = saved["warning"].as_str().unwrap_or_default();
-    assert!(warning.contains("outside the read folders") && warning.contains("save under a new name"), "{saved}");
+    assert!(warning.contains("outside the read roots") && warning.contains("save under a new name"), "{saved}");
     assert!(!warning.contains("backup_folder") && !warning.contains("options.set"), "{saved}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1257,8 +1235,10 @@ fn a_confined_command_that_changes_what_playback_reaches_narrows_the_take() {
     run(&mut s, "transport.play", json!({}));
     s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
     run(&mut s, "transport.mode", json!({"mode": "song"}));
-    s.hold_to(None);
+    // The wider folders begin the take; the take keeps only what the narrowing left.
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
     run(&mut s, "options.recordAudio", json!({"on": true}));
+    s.hold_to(None);
     let refused = s.take_file().is_err_and(|e| e.to_string().contains("outside the write root"));
     assert!(refused, "the take is held to what both commands covered");
     std::fs::remove_dir_all(&dir).unwrap();

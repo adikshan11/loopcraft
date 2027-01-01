@@ -1317,26 +1317,21 @@ impl Session {
         Destination::new(path, self.grants())
     }
 
-    /// Whether a save over `path` may keep a backup of what is there. A confined session copies the project only
-    /// when it may read the project and the backup folder is inside both its read and its write folders: the copy
-    /// is written with a plain file copy, which no other check covers. A refusal is not a failed save: the save goes
-    /// on without a backup, and the warning names the remedy.
+    /// Whether a save over `path` may keep a backup of what is there. A project the session may read is backed up; a
+    /// project outside the read roots gets no backup when the backup folder is in a read or write root, because the copy
+    /// would show or write what the session may not reach. A refusal is not a failed save: the save goes on without a
+    /// backup, and the warning names the remedy.
     pub(crate) fn may_back_up(&self, path: &str) -> Result<()> {
-        if self.grants().is_none() || prefs::with(|p| p.workspace.backups_keep) == 0 {
+        if self.grants().is_none() {
             return Ok(());
         }
-        if let Err(refused) = self.may_read(path) {
-            return Err(Error::BadParam(format!("its backup is not kept: the project is outside the read folders ({refused}); save under a new name instead")));
+        let Err(refused) = self.may_read(path) else { return Ok(()) };
+        let kept = prefs::with(|p| p.workspace.backups_keep) > 0;
+        let within = |dir: std::path::PathBuf| self.may_read(&dir).is_ok() || self.may_write(&dir).is_ok();
+        if kept && workspace::backup_folder().is_some_and(within) {
+            return Err(Error::BadParam(format!("its backup is not kept: the project is outside the read roots ({refused}); save under a new name instead")));
         }
-        let Some(dir) = workspace::backup_folder() else { return Ok(()) };
-        let inside_both = self.may_read(&dir).is_ok() && self.may_write(&dir).is_ok();
-        if inside_both {
-            return Ok(());
-        }
-        Err(Error::BadParam(format!(
-            "its backup is not kept: the backup folder {} is not inside both the read and the write folders; set backup_folder with options.set to a folder inside both, or save under a new name",
-            dir.display()
-        )))
+        Ok(())
     }
 
     /// File > Exit was run as a command: that it was, once, and the grants it was run under.
@@ -1437,8 +1432,20 @@ impl Session {
         let (recorded, plan) = (self.records_audio(), self.recording_plan());
         let reach = self.reach();
         let mut result = self.run(id, params);
-        if !recorded && self.recording_plan().is_some_and(|now| Some(now) != plan) {
-            self.take_grants = self.grants.clone();
+        let now = self.reach();
+        // Playback that starts now starts a new take: the folders of an earlier take do not carry into it.
+        if !reach.playing && now.playing {
+            self.take_grants = None;
+        }
+        if !recorded && self.recording_plan().is_some_and(|plan_now| Some(plan_now) != plan) {
+            // A take that begins under a confined command is held to its folders, and never wider than the takes narrowed before.
+            match self.grants.clone() {
+                None => self.take_grants = None,
+                Some(grants) => match narrowed(self.take_grants.as_ref(), &grants) {
+                    Ok(narrow) => self.take_grants = Some(narrow),
+                    Err(e) => result = Err(e),
+                },
+            }
         }
         // The folders that a marker arm kept hold the take that audio starts now (see `record_at_marker`), and go once Record is off.
         if !recorded
@@ -1451,7 +1458,6 @@ impl Session {
             self.marker_grants = None;
         }
         // A confined command that changes what playback reaches while it plays narrows the takes it may start later.
-        let now = self.reach();
         if let Some(grants) = self.grants.clone()
             && (reach.playing || now.playing)
             && now.changed_by_command(&reach)

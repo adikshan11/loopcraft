@@ -44,12 +44,11 @@ in `recordings/` beside it. These are held to the roots like the files you name:
   whatever the roots.
 - LoopCraft's own preferences, browser library and backups are still written, but only the user can
   change `backup_folder`, `backups_keep`, `recent_projects` and `reopen_last`, also by `options.reset`.
-  What an agent opens or saves does not go on the list of recent projects. A save over a project keeps
-  a backup of it only when the project is inside the read roots and the backup folder is inside both the
-  read and the write roots. Otherwise the save goes on without a backup, and its answer's `warning` says why
-  and names the remedy: a project outside the read roots is saved under a new name, and a backup folder is
-  set with `options.set` (`backup_folder`) to a folder inside both roots. `backup_folder` is a saved user
-  preference, so changing it also changes the desktop app.
+  What an agent opens or saves does not go on the list of recent projects. A save over a project the agent
+  may read keeps a backup of what it replaces in `backup_folder`. A project outside the read roots keeps no
+  backup while the backup folder is in a read or write root; the save goes on, and its answer's `warning`
+  says why and names the remedy: save under a new name. `backup_folder` is a saved user preference, so
+  changing it also changes the desktop app.
 - While a take is open or armed, a confined request may not replace the project (`file.new`, `file.open`
   and the like are refused): the take is committed to the project it started in. A take is held to the
   folders of the confined command that started playback or changed what playback reaches while it plays,
