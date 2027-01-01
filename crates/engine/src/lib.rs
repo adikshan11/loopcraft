@@ -12,7 +12,7 @@ use destination::Destination;
 use loopcraft_audio::{PlayMode, Renderer, SampleBank};
 pub use loopcraft_audio::{SPECTRUM_BINS, Snapshot};
 use loopcraft_dsp::{AudioBuffer, SoundFont};
-use loopcraft_project::{MarkerKind, Plugin, PluginKind, Project};
+use loopcraft_project::{Marker, MarkerKind, Plugin, PluginKind, Project, Tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
