@@ -834,11 +834,12 @@ impl Session {
         if crate::granted(self.grants(), &dir, Access::Write).is_ok() {
             return Ok(dir);
         }
-        let Some(beside) = capture.and_then(|capture| capture.path.parent()) else { return Ok(dir) };
+        // With no capture there is nowhere else to keep the take: the recordings folder itself is refused.
+        let beside = capture.and_then(|capture| capture.path.parent()).unwrap_or(dir.as_path()).to_path_buf();
         // Refused as an Io error, so the desktop keeps the capture where it was recorded and says where (it drops any other
         // error's take): a take is never lost to a folder a confined command narrowed out.
-        crate::granted(self.grants(), beside, Access::Write).map_err(|e| Error::Io(format!("{}: {e}", beside.display())))?;
-        Ok(beside.to_path_buf())
+        crate::granted(self.grants(), &beside, Access::Write).map_err(|e| Error::Io(format!("{}: {e}", beside.display())))?;
+        Ok(beside)
     }
 
     /// Keeps a recorded take that capture began at `start_tick`: cuts the latency it is handed
@@ -1128,7 +1129,7 @@ impl Session {
     /// A take to capture into ([`TakeFile`]): an unfinished one in the recordings folder, made
     /// when the input runs. This is where it is held to write roots: once begun, a take is kept.
     pub fn take_file(&self) -> Result<TakeFile> {
-        let (dir, grants) = (self.recordings_dir()?, self.recording_grants().cloned());
+        let (dir, grants) = (self.recordings_dir()?, self.recording_grants());
         crate::granted(grants.as_ref(), &dir, Access::Write)?;
         let longest = longest_take_secs(self.with_renderer(|r| r.sample_rate()));
         let mut file = TakeFile::new(Self::free_file(&dir, |n| format!("Unfinished take {n}.wav"))?, longest);
@@ -1168,6 +1169,22 @@ mod tests {
         s.hold_to(Some(Roots::default()));
         assert!(s.take_dir(Some(&capture)).is_err(), "no folder is held: nothing is kept");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A take with no capture to keep it beside is kept only in the recordings folder, and a confined command that may not
+    /// write there keeps nothing: the folder is refused rather than returned for the caller to write into.
+    #[test]
+    fn a_take_with_no_capture_is_not_kept_in_a_folder_it_may_not_write() {
+        let (mut s, dir) = session("uncaptured-take-dir");
+        let recordings = dir.join("recordings");
+        assert_eq!(s.take_dir(None).unwrap(), recordings, "unconfined, the recordings folder is used");
+        let elsewhere = Roots::new(std::slice::from_ref(&dir.join("other")), std::slice::from_ref(&dir.join("other"))).unwrap();
+        s.hold_to(Some(elsewhere));
+        assert!(s.take_dir(None).is_err(), "the recordings folder is outside the write roots: refused");
+        s.hold_to(Some(Roots::default()));
+        assert!(s.take_dir(None).is_err(), "no folder is held: refused");
+        assert!(!recordings.exists(), "nothing is written while the take is refused");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn sine(frames: usize) -> AudioBuffer {

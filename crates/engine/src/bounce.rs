@@ -202,7 +202,7 @@ fn render_pattern(s: &mut Session, p: &Value, id: &'static str, replace: bool, m
     if replace && target_changed {
         let path = s.keep_wav(&audio, |n| format!("{} {n}.wav", safe_name(&name)))?;
         let warning = format!("The pattern changed while it was rendered: the playlist is left as it is, and the audio is kept in {path}");
-        return Ok(with_warnings(json!({"path": path, "replaced": 0, "warning": warning}), &warnings));
+        return Ok(with_render_warnings(json!({"path": path, "replaced": 0, "warning": warning}), &warnings));
     }
     let dir = s.output_dir()?;
     let io = |at: &Path, e: std::io::Error| Error::Io(format!("{}: {e}", at.display()));
@@ -251,11 +251,11 @@ fn render_pattern(s: &mut Session, p: &Value, id: &'static str, replace: bool, m
     }
     // Written last: a render that is turned away leaves no file behind.
     std::fs::write(&file, wav).map_err(|e| io(&file, e))?;
-    Ok(with_warnings(json!({"path": path, "channel": placed["channel"], "replaced": replaced}), &warnings))
+    Ok(with_render_warnings(json!({"path": path, "channel": placed["channel"], "replaced": replaced}), &warnings))
 }
 
 /// `value`, with the `warnings` of the render it came from when there are any: what a render left out is said to its caller.
-fn with_warnings(mut value: Value, warnings: &Value) -> Value {
+fn with_render_warnings(mut value: Value, warnings: &Value) -> Value {
     if !warnings.is_null() {
         value["warnings"] = warnings.clone();
     }
@@ -402,7 +402,7 @@ fn consolidate(s: &mut Session, p: &Value) -> Result<Value> {
         place += 1;
         !places.contains(&(place - 1))
     });
-    Ok(with_warnings(json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "replaced": places.len()}), &warnings))
+    Ok(with_render_warnings(json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "replaced": places.len()}), &warnings))
 }
 
 /// Freezes a playlist track: renders its clips as a bounce does, through their channels and the
@@ -443,7 +443,7 @@ fn freeze(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(clip) = project.clips.last_mut() {
         clip.audio.frozen = id;
     }
-    Ok(with_warnings(json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "frozen": places.len()}), &warnings))
+    Ok(with_render_warnings(json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "frozen": places.len()}), &warnings))
 }
 
 /// Replaces the frozen render with its originals in this arrangement. Other arrangements

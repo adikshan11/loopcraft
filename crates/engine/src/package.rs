@@ -573,10 +573,14 @@ fn read_package(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Opens a zipped package as the project: its samples are unpacked into a folder of their own beside it, and the
+/// project replaces the current one (refused over an open take before anything is read or unpacked).
 pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     let path = path_of(p)?;
     let io = |e: &dyn std::fmt::Display| Error::Io(format!("{path}: {e}"));
     s.may_read(path)?;
+    // Refused before anything is unpacked or forgotten: a replacement that the take forbids must leave no file behind.
+    s.may_replace()?;
     let bytes = read_package(Path::new(path), limit).map_err(|e| io(&e))?;
     let mut archive = zip::open_validated(&bytes).map_err(|e| io(&e))?;
     let json = archive.read(PROJECT_ENTRY).map_err(|e| io(&e))?.ok_or_else(|| io(&format_args!("not a LoopCraft package (no {PROJECT_ENTRY} inside)")))?;
@@ -2195,6 +2199,25 @@ mod tests {
             assert!(peak > 0.01 && off < peak * 1e-3, "{name}: the stems differ from the mix by {off} (peak {peak}): {stems}");
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    /// A package with samples is not opened over an open take: the refusal comes before anything is unpacked.
+    #[test]
+    fn a_package_is_refused_over_an_open_take_before_anything_is_unpacked() {
+        let dir = temp("zip-take-open");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tone.wav"), encode_wav(&tone(220.0), WavFormat::Pcm16)).unwrap();
+        let mut s = Session::default();
+        sampler(&mut s, dir.join("tone.wav").to_str().unwrap(), 0);
+        let out = run(&mut s, "file.exportZip", json!({"path": dir.join("song").to_str().unwrap()}));
+        let zip_path = out["path"].as_str().unwrap().to_owned();
+        let mut t = Session::default();
+        t.hold_to(Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap()));
+        t.set_take_open(true);
+        let refused = t.execute("file.openZip", &json!({"path": zip_path})).unwrap_err().to_string();
+        assert!(refused.contains("take is open"), "{refused}");
+        assert!(!dir.join("song_unpacked").exists(), "nothing is unpacked over a take");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A pattern render that leaves out an installed instrument says so in what it returns, with the audio it makes:

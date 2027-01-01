@@ -24,11 +24,11 @@ impl Scoped {
 const PATHS: [(&str, Access); 5] =
     [("path", Access::Read), ("soundfont", Access::Read), ("sample", Access::Read), ("folder", Access::Read), ("out", Access::Write)];
 
-/// `params` with their relative paths made absolute.
+/// `params` with their relative paths made absolute. An empty path is not a path: it is left as it is.
 fn absolute(params: &Value) -> Value {
     let mut params = if params.is_null() { json!({}) } else { params.clone() };
     for (key, _) in PATHS {
-        let path = params[key].as_str().and_then(|path| std::path::absolute(path).ok());
+        let path = params[key].as_str().filter(|path| !path.is_empty()).and_then(|path| std::path::absolute(path).ok());
         if let Some(path) = path.as_deref().and_then(Path::to_str) {
             params[key] = json!(path);
         }
@@ -43,6 +43,7 @@ fn listed(folders: &[PathBuf]) -> Result<Value, String> {
 }
 
 impl Backend for Scoped {
+    /// Checks `method` (or the command of `engine.execute`) against the roots, then passes it on with the roots when the app or the session must check each file itself.
     fn call(&mut self, method: &str, request: &Value) -> Result<Value, String> {
         let (id, params) = match method {
             "engine.execute" => (request["command"].as_str().unwrap_or_default(), &request["params"]),
@@ -50,6 +51,10 @@ impl Backend for Scoped {
         };
         if id == "script.run" {
             return Err("Use the headless server for scripts. The running app cannot check each nested command against the bridge's file grants.".into());
+        }
+        // A library search is confined only through `engine.execute`, which hands the app or the headless session its roots.
+        if method != "engine.execute" && id == "browser.search" {
+            return Err("browser.search is run with engine.execute: a direct call would search outside the agent's read roots".into());
         }
         check(&self.roots, id, params)?;
         // The app runs in a folder of its own: it is given each path as it was checked here.
@@ -70,6 +75,11 @@ impl Backend for Scoped {
     }
 }
 
+/// Whether an empty `key` of command `id` clears what it names rather than naming a path.
+fn clears(id: &str, key: &str) -> bool {
+    id == "mixer.effect" && key == "sample"
+}
+
 /// Whether an agent held to `roots` may run command `id` with `params`.
 pub fn check(roots: &Roots, id: &str, params: &Value) -> Result<(), String> {
     let write =
@@ -85,7 +95,6 @@ pub fn check(roots: &Roots, id: &str, params: &Value) -> Result<(), String> {
             | "file.recover"
             | "file.discardRecovery"
             | "file.backups"
-            | "browser.search"
             | "preset.save"
             | "script.save"
             | "script.list"
@@ -98,7 +107,8 @@ pub fn check(roots: &Roots, id: &str, params: &Value) -> Result<(), String> {
     }
     for (key, access) in PATHS {
         let access = if key == "path" && write { Access::Write } else { access };
-        if let Some(path) = params[key].as_str() {
+        // An empty impulse response is cleared, not loaded: `mixer.effect` takes `sample: ""` for that.
+        if let Some(path) = params[key].as_str().filter(|path| !(path.is_empty() && clears(id, key))) {
             roots.check(Path::new(path), access).map_err(|e| e.to_string())?;
         }
     }
@@ -110,6 +120,24 @@ mod tests {
     use super::*;
     use crate::Headless;
     use loopcraft_engine::Session;
+
+    /// A confined agent may search its library (the search lists only what its read roots hold) and clear an impulse
+    /// response with an empty `sample`, but an empty path that names a file is still refused.
+    #[test]
+    fn a_confined_agent_may_search_and_clear_an_impulse_response() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-automation-{}-empty-path", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+        assert!(check(&roots, "browser.search", &json!({"query": "kick"})).is_ok());
+        let mut direct = Scoped::new(Box::new(Headless(Session::default())), roots.clone(), &[dir.clone()], &[dir.clone()]).unwrap();
+        assert!(direct.call("browser.search", &json!({"query": "kick"})).is_err(), "a direct search is refused");
+        assert!(check(&roots, "mixer.effect", &json!({"insert": 1, "slot": 0, "sample": ""})).is_ok());
+        assert_eq!(absolute(&json!({"sample": ""}))["sample"], json!(""), "an empty sample stays empty");
+        assert!(check(&roots, "mixer.effect", &json!({"insert": 1, "slot": 0, "sample": "/etc/ir.wav"})).is_err());
+        assert!(check(&roots, "file.recover", &json!({})).is_err(), "recovery stays with the user");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// They act on files in the user's data folder, for which there is no grant.
     #[test]

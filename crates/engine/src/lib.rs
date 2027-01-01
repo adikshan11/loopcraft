@@ -470,6 +470,8 @@ struct Reach {
     meter: (u32, u32),
     /// Whether playback is in performance mode: a marker is not reached while it is (see [`Renderer::performing`]).
     performing: bool,
+    /// Whether Record is armed: a command that arms it makes the take, so that take is held to the command's folders.
+    armed: bool,
 }
 
 impl Reach {
@@ -489,6 +491,7 @@ impl Reach {
             || self.jumps != before.jumps
             || self.meter != before.meter
             || self.performing != before.performing
+            || (!before.armed && self.armed)
     }
 }
 
@@ -1484,6 +1487,7 @@ impl Session {
             jumps: self.project.jumps,
             meter: (self.project.beats_per_bar, self.project.beat_unit),
             performing,
+            armed: self.live.armed,
         }
     }
 
@@ -1492,9 +1496,11 @@ impl Session {
         self.live.armed && self.record_audio && self.with_renderer(|r| r.playing)
     }
 
-    /// The grants for a take that begins now: those of the command that has it recorded.
-    pub(crate) fn recording_grants(&self) -> Option<&Roots> {
-        if self.records_audio() { &self.take_grants } else { &self.grants }.as_ref()
+    /// The grants for a take that begins now. A take already recording keeps its own folders, whatever command runs meanwhile.
+    /// Otherwise the grants in force, narrowed by the folders the takes are held to (see [`Self::take_held_to`]): playback
+    /// that a command stopped a moment before still holds it.
+    pub(crate) fn recording_grants(&self) -> Option<Roots> {
+        if self.records_audio() { self.take_grants.clone() } else { self.take_held_to(self.grants.as_ref()) }
     }
 
     /// The grants a take is committed under: those it began under (`begun`), narrowed by every command that narrowed the
@@ -1568,11 +1574,22 @@ impl Session {
         if !self.live.armed {
             self.marker_grants = None;
         }
-        // A confined command that changes what playback reaches narrows the takes it may start later. A seek or a queued
-        // jump counts while paused too: playback resumes from there.
-        let moved = now.command_moves != reach.command_moves;
+        // A confined command that changes what playback reaches, or arms Record, narrows the takes it may start later. A seek,
+        // a queued jump or a marker edit counts while paused too: playback resumes from there.
+        // The Stop command (whether playback was running or already stopped, as after a paused edit), with Record off, no
+        // take open and no Record marker pending, leaves no folders behind: the
+        // stop's own seek home is not a reason to hold a take, so it narrows nothing and the takes let go of what they were
+        // held to. A stop the audio block makes while this command runs is not the command's, and keeps them.
+        let stopped = id == "transport.stop"
+            && !now.playing
+            && !self.live.armed
+            && !self.take_open
+            && !self.with_renderer(|r| r.record_pending());
+        if stopped {
+            self.take_grants = None;
+        }
         if let Some(grants) = self.grants.clone()
-            && (reach.playing || now.playing || moved)
+            && !stopped
             && now.changed_by_command(&reach)
         {
             match narrowed(self.take_grants.as_ref(), &grants) {

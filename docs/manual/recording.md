@@ -274,7 +274,7 @@ when the command ran, in script order; one for another port goes there beside th
 which keeps its notes and sync. If a send to the other port fails, the status names the port
 and the rest of that patch is skipped. A failed script discards its pending changes. To send to
 hardware from MCP, start the desktop app with `--control <port>` and connect with
-`loopcraft-cli mcp --bridge <port>`. A headless session warns and queues nothing. The command
+`loopcraft-cli mcp --automation-read-root <folder> --automation-write-root <folder> --bridge <port>`. A headless session warns and queues nothing. The command
 warns if no port is selected or the host has yet to confirm that port opened. If you unplug a
 device after it opens, the warning may only appear after you rescan devices.
 
