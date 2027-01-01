@@ -1250,8 +1250,17 @@ fn a_confined_command_that_changes_what_playback_reaches_narrows_the_take() {
 /// command made, so it narrows no take. A command that starts playback, moves the loop, or queues a jump does narrow.
 #[test]
 fn only_a_command_change_to_what_playback_reaches_counts_as_a_change() {
-    let base =
-        Reach { markers: Vec::new(), song_len: 0, loop_range: None, playing: true, song_mode: false, record_audio: false, seeks: 0, jump: Some((1.0, 2.0)) };
+    let base = Reach {
+        markers: Vec::new(),
+        song_len: 0,
+        loop_range: None,
+        playing: true,
+        song_mode: false,
+        record_audio: false,
+        seeks: 0,
+        jump: Some((1.0, 2.0)),
+        jumps: Default::default(),
+    };
     let stopped_by_callback = Reach { playing: false, jump: None, ..base.clone() };
     assert!(!stopped_by_callback.changed_by_command(&base), "a stop or a landed jump is not a command change");
     let looped = Reach { loop_range: Some((0, 960)), ..base.clone() };
