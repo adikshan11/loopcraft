@@ -1246,29 +1246,44 @@ fn a_confined_command_that_changes_what_playback_reaches_narrows_the_take() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// The audio callback stops playback at a stop marker and clears a landed jump between two snapshots. That is not a change a
-/// command made, so it narrows no take. A command that starts playback, moves the loop, or queues a jump does narrow.
+/// The audio block plays the song across a real stop marker: it stops the song there, and that stop is not a command's, so
+/// the take a confined command narrowed keeps exactly its folders through it, and a later confined command narrows nothing
+/// further.
 #[test]
-fn only_a_command_change_to_what_playback_reaches_counts_as_a_change() {
-    let base = Reach {
-        markers: Vec::new(),
-        song_len: 0,
-        loop_range: None,
-        playing: true,
-        song_mode: false,
-        record_audio: false,
-        seeks: 0,
-        jump: Some((1.0, 2.0)),
-        jumps: Default::default(),
-    };
-    let stopped_by_callback = Reach { playing: false, jump: None, ..base.clone() };
-    assert!(!stopped_by_callback.changed_by_command(&base), "a stop or a landed jump is not a command change");
-    let looped = Reach { loop_range: Some((0, 960)), ..base.clone() };
-    assert!(looped.changed_by_command(&base), "a command that moves the loop narrows");
-    let queued = Reach { jump: Some((3.0, 4.0)), ..base.clone() };
-    assert!(queued.changed_by_command(&base), "a newly queued jump narrows");
-    let started = Reach { playing: false, ..base.clone() };
-    assert!(Reach { playing: true, ..started.clone() }.changed_by_command(&started), "starting playback narrows");
+fn a_block_stop_at_a_stop_marker_leaves_the_take_as_the_command_made_it() {
+    let dir = autosave::data_dir().unwrap();
+    let (inside, other) = (dir.join("inside"), dir.join("other"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = Session { path: Some(inside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    // The song has a length past the stop marker, or it would end before reaching it.
+    run(&mut s, "marker.add", json!({"tick": 1920, "kind": "end"}));
+    run(&mut s, "marker.add", json!({"tick": 960, "kind": "stop"}));
+    run(&mut s, "transport.mode", json!({"mode": "song"}));
+    // Playback begins under both folders; a seek under `other` narrows the take to the folders both cover.
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    run(&mut s, "transport.play", json!({}));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+    run(&mut s, "transport.seek", json!({"tick": 0}));
+    s.hold_to(None);
+    let narrowed = s.take_grants.as_ref().map(|held| held.write().to_vec());
+    assert!(narrowed.as_ref().is_some_and(|held| !held.is_empty() && held.iter().all(|p| p.starts_with(&other))), "{narrowed:?}");
+    // The audio block plays on to the stop marker, stops there, and no command made that stop.
+    let mut block = [0.0f32; 2 * 333];
+    let mut blocks = 0;
+    while s.with_renderer(|r| r.playing) && blocks < 4000 {
+        s.with_renderer(|r| r.render(&mut block));
+        blocks += 1;
+    }
+    assert!(!s.with_renderer(|r| r.playing), "the stop marker stopped the song");
+    assert_eq!(s.with_renderer(|r| r.pos_ticks()), 0.0, "the stop rewinds to the start");
+    assert_eq!(s.take_grants.as_ref().map(|held| held.write().to_vec()), narrowed, "the block's stop narrows no take");
+    // A confined command after the stop narrows nothing further: the take keeps what it had.
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    run(&mut s, "transport.seek", json!({"tick": 0}));
+    s.hold_to(None);
+    assert_eq!(s.take_grants.as_ref().map(|held| held.write().to_vec()), narrowed, "a later command narrows nothing more");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A confined change of the jump quantization while the song plays narrows the take: the quantization sets the line a jump
@@ -1339,4 +1354,61 @@ fn a_take_narrowed_by_a_seek_survives_a_plain_stop_and_a_play() {
     let refused = s.take_file().is_err_and(|e| e.to_string().contains("outside the write root"));
     assert!(refused, "the seek's narrowed folders still hold the take after a plain stop and a play");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A project that replaces the one a take was narrowed in starts its takes free of the old folders: a confined seek had
+/// narrowed the take to its folder, and the replacement clears that.
+#[test]
+fn a_replaced_project_starts_its_takes_free_of_the_old_folders() {
+    let dir = autosave::data_dir().unwrap();
+    let inside = dir.join("inside");
+    std::fs::create_dir_all(&inside).unwrap();
+    let mut s = Session::default();
+    s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_owned());
+    s.hold_to(Some(Roots::new(std::slice::from_ref(&inside), std::slice::from_ref(&inside)).unwrap()));
+    run(&mut s, "transport.seek", json!({"tick": 0}));
+    s.hold_to(None);
+    assert!(s.take_grants.is_some(), "the confined seek narrowed the take");
+    run(&mut s, "file.new", json!({}));
+    assert!(s.take_grants.is_none(), "the new project's takes are not held to the old folders");
+}
+
+/// A desktop take's flag is a hold on the project while the take is open or Record is armed. Clearing the flag while
+/// Record stays armed keeps the hold and the take's folders; a disarmed take whose flag is still set keeps the hold
+/// until it is committed. (Pins the answers to the take-flag findings: see the gate notes.)
+#[test]
+fn the_take_flag_holds_the_project_until_the_take_ends_and_keeps_its_folders_while_armed() {
+    let dir = autosave::data_dir().unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let roots = Roots::new(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+    let mut s = Session::default();
+    s.hold_to(Some(roots.clone()));
+    s.take_grants = Some(roots.clone());
+    s.live.armed = true;
+    s.set_take_open(true);
+    assert!(s.may_replace().is_err(), "an open take holds the project");
+    s.set_take_open(false);
+    assert!(s.may_replace().is_err(), "the armed Record still holds the project");
+    assert_eq!(s.take_grants.as_ref().map(|held| held.write().to_vec()), Some(roots.write().to_vec()), "the take keeps its folders while armed");
+    s.live.armed = false;
+    s.set_take_open(true);
+    assert!(s.may_replace().is_err(), "a disarmed take still holds the project until it is committed");
+    s.set_take_open(false);
+    assert!(s.may_replace().is_ok(), "once the take is over the project may be replaced");
+}
+
+/// A folder granted as a real folder that has since become a link is refused by a narrowing, not followed to where the
+/// link points: the take gets nothing rather than a folder it was never granted.
+#[cfg(unix)]
+#[test]
+fn a_narrowing_refuses_a_granted_folder_that_became_a_link() {
+    let dir = autosave::data_dir().unwrap();
+    let (inside, sub, outside) = (dir.join("inside"), dir.join("inside").join("sub"), dir.join("outside"));
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let held = Roots::new(std::slice::from_ref(&sub), std::slice::from_ref(&sub)).unwrap();
+    let granted = Roots::new(std::slice::from_ref(&inside), std::slice::from_ref(&inside)).unwrap();
+    std::fs::remove_dir(&sub).unwrap();
+    std::os::unix::fs::symlink(&outside, &sub).unwrap();
+    assert!(crate::narrowed(Some(&held), &granted).is_err(), "the link is not followed to the folder it points to");
 }

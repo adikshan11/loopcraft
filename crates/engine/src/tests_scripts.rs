@@ -415,3 +415,34 @@ fn a_failed_script_puts_back_the_jump_that_was_queued() {
     fails(&mut s, "transport.seek {\"tick\": 2400}\nchannel.select {\"channel\": 99}");
     assert_eq!(s.with_renderer(|r| r.jump_target()), queued, "the refused script left its own jump queued");
 }
+
+/// A failed script puts back the jump it found queued while playback plays on under it: no wrap passed the line, so the
+/// jump is restored.
+#[test]
+fn a_failed_script_restores_its_jump_while_playback_plays_on() {
+    let mut s = Session::default();
+    command(&mut s, "playlist.quantizeJumps", json!({"value": "bar"}));
+    command(&mut s, "transport.mode", json!({"mode": "song"}));
+    command(&mut s, "transport.seek", json!({"tick": 100}));
+    command(&mut s, "transport.play", json!({}));
+    command(&mut s, "transport.seek", json!({"tick": 1600}));
+    let queued = s.with_renderer(|r| r.jump_target());
+    assert!(queued.is_some(), "the seek waits for its line");
+    // The block plays a little before the script runs: no wrap, no queue change.
+    s.with_renderer(|r| {
+        let mut block = [0.0f32; 2 * 333];
+        r.render(&mut block);
+    });
+    fails(&mut s, "transport.seek {\"tick\": 2400}\nchannel.select {\"channel\": 99}");
+    assert_eq!(s.with_renderer(|r| r.jump_target()), queued, "normal playback does not stop the restore");
+}
+
+/// A pending Record marker survives a script that replaces the project and then fails: the project comes back, and the
+/// marker with it.
+#[test]
+fn a_failed_script_that_replaced_the_project_puts_back_the_pending_record() {
+    let mut s = Session::default();
+    s.with_renderer(|r| r.set_record_pending(true));
+    fails(&mut s, "file.new\nchannel.select {\"channel\": 99}");
+    assert!(s.with_renderer(|r| r.record_pending()), "the pending record marker is still pending");
+}

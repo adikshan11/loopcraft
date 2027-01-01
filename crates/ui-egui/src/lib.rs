@@ -1075,7 +1075,12 @@ impl LoopcraftApp {
     /// Ends the take and keeps what it captured in the playlist: the channels the input
     /// settings pick, moved earlier by the round trip ([`recording`]).
     fn end_take(&mut self) {
-        let (Some(pos), Some(recorder)) = (self.take.take(), self.recorder.as_mut()) else { return };
+        let Some(pos) = self.take else { return };
+        if self.recorder.is_none() {
+            self.set_take(None);
+            return;
+        }
+        let Some(recorder) = self.recorder.as_mut() else { return };
         let (waited, stopped, saved) = (std::mem::take(&mut self.waited), recorder.stop(), loopcraft_engine::prefs::stored());
         let kept = stopped.and_then(|mut file| {
             let committed = file.read().and_then(|audio| {
@@ -1113,12 +1118,22 @@ impl LoopcraftApp {
                 Err(e) => Err(file.trouble().map_or_else(|| e.to_string(), |trouble| format!("{e}: {trouble}"))),
             }
         });
+        // The take is over once it is committed or let go: the session holds the project until then.
+        self.set_take(None);
         match kept {
             Ok(Some(trouble)) => self.status = format!("Audio recording: {trouble}"),
             Ok(None) if self.rec.clipped => self.status = "The input clipped during this take: turn it down and record the take again".into(),
             Ok(None) => self.status.clear(),
             Err(e) => self.status = format!("Audio recording: {e}"),
         }
+    }
+
+    /// Sets the take in progress (`Some` where it began), and tells the session a take is open: a confined session
+    /// refuses to replace the project meanwhile ([`loopcraft_engine::Session::set_take_open`]). Every start and end of a
+    /// take goes through here, so the session's flag cannot outlive the take.
+    fn set_take(&mut self, take: Option<f64>) {
+        self.take = take;
+        self.session.set_take_open(take.is_some());
     }
 
     /// The song moves: it plays, and is past any count-in or wait for input.
@@ -1136,10 +1151,12 @@ impl LoopcraftApp {
             self.status = "Recording audio needs an audio input: it is not available in this version of LoopCraft".into();
         }
         // A cancelled recording lets its take go, and its file with it.
-        if std::mem::take(&mut self.session.live.cancelled)
-            && let (Some(_), Some(recorder)) = (self.take.take(), self.recorder.as_mut())
-        {
-            let _ = recorder.stop();
+        if std::mem::take(&mut self.session.live.cancelled) {
+            let taking = self.take.is_some();
+            self.set_take(None);
+            if taking && let Some(recorder) = self.recorder.as_mut() {
+                let _ = recorder.stop();
+            }
         }
         self.follow_input();
         let waiting = self.lead == LeadIn::Input;
@@ -1174,7 +1191,8 @@ impl LoopcraftApp {
                     {
                         pos = f64::from(from);
                     }
-                    (self.take, self.waited) = (Some(pos), waiting);
+                    self.set_take(Some(pos));
+                    self.waited = waiting;
                     (self.rec.started, self.rec.lap, self.rec.whole, self.rec.clipped) = (self.now, lap, explicit.is_none(), false);
                 }
                 Err(e) => {
@@ -3505,6 +3523,8 @@ mod tests {
         assert_eq!(notes(&app), first);
     }
 
+    /// A recording pass writes notes over the loop, takes back a cancelled pass, and an audio take is let go when cancelled,
+    /// holding the session open from its start to its cancel.
     #[test]
     fn a_recording_pass_follows_blend_and_loop_record_and_can_be_cancelled() {
         let (mut app, dir) = app("pass");
@@ -3559,13 +3579,27 @@ mod tests {
         app.exec("tools.recordAudio", json!({}));
         advance(&mut app, 4800);
         app.record_audio();
-        assert!(app.recording && app.take.is_some());
+        assert!(app.recording && app.take.is_some() && app.session.is_take_open(), "the take holds the session open");
         app.invoke("transport.cancelRecording");
         app.record_audio();
         advance(&mut app, 0);
         app.record_audio();
         let files = std::fs::read_dir(dir.join("recordings")).map_or(0, Iterator::count);
         assert!(app.take.is_none() && app.session.project.channels.len() == channels && app.session.project.clips.is_empty() && files == 0);
+        assert!(!app.session.is_take_open(), "a cancelled take lets the session go");
+    }
+
+    /// A desktop take holds the session open from the moment it begins until the song stops and it ends, and the hold
+    /// ends with the take.
+    #[test]
+    fn a_desktop_take_holds_the_session_open_until_the_song_stops() {
+        let dir = rig::sandbox("take-open-stop");
+        let mut rig = with_plugin_editor(&dir);
+        begin_take(&mut rig);
+        assert!(rig.app().session.is_take_open(), "the take holds the project open");
+        rig.run("transport.stop", json!({}));
+        rig.frames(3);
+        assert!(rig.app().take.is_none() && !rig.app().session.is_take_open(), "the take ended, and the hold went with it");
     }
 
     #[test]
@@ -5908,6 +5942,7 @@ mod tests {
         output.textures_delta.clear();
     }
 
+    /// Installing the app hands the display backend to the window system, so Wayland keeps floating panels in the app.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn install_passes_the_display_backend_so_wayland_keeps_floating_panels_in_app() {
@@ -5931,3 +5966,23 @@ mod tests {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod updates;
+
+#[cfg(test)]
+mod take_pins {
+    /// Every take starts, ends and is cancelled through `set_take`, the one place that writes the take and the session's
+    /// take-open flag together. Loop-record rollover starts a take through the same path, so a rollover cannot leave the
+    /// flag behind (pins the answer to the loop-record question: rollover does not assign the take).
+    #[test]
+    fn only_set_take_assigns_the_take() {
+        for (name, source) in [("lib.rs", include_str!("lib.rs")), ("recording.rs", include_str!("recording.rs"))] {
+            for (line_no, line) in source.lines().enumerate() {
+                let code = line.trim();
+                if code.starts_with("//") || code == concat!("self.take", " = take;") {
+                    continue;
+                }
+                let (assign, take) = (concat!("self.take", " = "), concat!("self.take", ".take()"));
+                assert!(!code.contains(assign) && !code.contains(take), "{name}:{} assigns the take outside set_take: {code}", line_no + 1);
+            }
+        }
+    }
+}

@@ -408,6 +408,7 @@ fn a_render_names_a_left_out_instrument_that_held_notes(folders: &Folders) {
     (0..4).for_each(|plugin| _ = run(&mut user, "plugin.addInstalled", json!({"plugin": plugin, "insert": 1})));
     let row = Session::default().project.channels.len() + 1;
     assert_eq!(Path::new(&user.project.channels[row].plugin.hosted.as_ref().unwrap().path), folders.far.as_path());
+    let instrument = user.project.channels[row].plugin.hosted.as_ref().unwrap().name.clone();
     run(&mut user, "note.add", json!({"channel": row, "key": 60, "start": 0, "len": 96}));
     let song = folders.read.join("noted.loopproj");
     run(&mut user, "file.save", json!({"path": song}));
@@ -418,7 +419,9 @@ fn a_render_names_a_left_out_instrument_that_held_notes(folders: &Folders) {
     s.hold_to(folders.agent());
     run(&mut s, "file.open", json!({"path": song}));
     let out = run(&mut s, "file.export", json!({"path": folders.read.join("noted.wav"), "mode": "pattern"}));
-    let named = out["warnings"].as_array().is_some_and(|warnings| warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains(LEFT_OUT))));
+    // The warning for the channel names the instrument and says the channel is silent: an effect's warning does not.
+    let silent = |w: &str| w.contains(LEFT_OUT) && w.contains(&instrument) && w.contains("is silent in this render");
+    let named = out["warnings"].as_array().is_some_and(|warnings| warnings.iter().any(|w| w.as_str().is_some_and(silent)));
     assert!(named, "the render names the instrument it left out: {out}");
     assert_eq!(loads(&s, &folders.far), 0, "the left-out instrument is not loaded for the render");
 }
