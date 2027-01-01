@@ -1316,3 +1316,27 @@ fn a_take_narrowed_by_a_seek_survives_a_pause_and_a_desktop_resume() {
     assert!(refused, "the seek's narrowed folders still hold the take after a pause and a resume");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The engine's own pause is Stop (`transport.stop`), not the renderer's pause call: a plain stop with Record still armed
+/// keeps the narrowed folders of a confined seek, and a later play does too.
+#[test]
+fn a_take_narrowed_by_a_seek_survives_a_plain_stop_and_a_play() {
+    let dir = autosave::data_dir().unwrap();
+    let (inside, other) = (dir.join("inside"), dir.join("other"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = Session { path: Some(inside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    run(&mut s, "marker.add", json!({"tick": 960, "kind": "record"}));
+    run(&mut s, "options.recordAudio", json!({"on": true}));
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    run(&mut s, "transport.play", json!({}));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+    run(&mut s, "transport.seek", json!({"tick": 1600}));
+    s.hold_to(None);
+    run(&mut s, "transport.stop", json!({}));
+    run(&mut s, "transport.play", json!({}));
+    s.record_at_marker().unwrap();
+    let refused = s.take_file().is_err_and(|e| e.to_string().contains("outside the write root"));
+    assert!(refused, "the seek's narrowed folders still hold the take after a plain stop and a play");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
