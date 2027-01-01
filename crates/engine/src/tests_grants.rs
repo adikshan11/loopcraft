@@ -1222,3 +1222,44 @@ fn a_confined_session_keeps_its_project_while_a_take_is_open() {
     s.execute("file.new", &json!({})).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A marker arm of Record with audio off keeps the folders of the command that started playback. Audio enabled later,
+/// even by a command that is not confined, still has its take held to those folders.
+#[test]
+fn a_take_that_audio_starts_after_a_marker_arm_is_held_to_the_folders_that_armed_it() {
+    let dir = autosave::data_dir().unwrap();
+    let (inside, outside) = (dir.join("inside"), dir.join("outside"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let mut s = Session { path: Some(outside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    run(&mut s, "marker.add", json!({"tick": 960, "kind": "record"}));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap()));
+    run(&mut s, "transport.play", json!({}));
+    s.hold_to(None);
+    s.record_at_marker().unwrap();
+    run(&mut s, "options.recordAudio", json!({"on": true}));
+    let refused = s.take_file().is_err_and(|e| e.to_string().contains("outside the write root"));
+    assert!(refused, "the take is held to the folders that armed it");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A confined command that changes what playback reaches narrows the folders a take may use: a take that a later command
+/// lets begin is held to what both commands cover, so a second command cannot widen it.
+#[test]
+fn a_confined_command_that_changes_what_playback_reaches_narrows_the_take() {
+    let dir = autosave::data_dir().unwrap();
+    let (inside, other) = (dir.join("inside"), dir.join("other"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = Session { path: Some(inside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    run(&mut s, "marker.add", json!({"tick": 960, "kind": "record"}));
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    run(&mut s, "transport.play", json!({}));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+    run(&mut s, "transport.mode", json!({"mode": "song"}));
+    s.hold_to(None);
+    run(&mut s, "options.recordAudio", json!({"on": true}));
+    let refused = s.take_file().is_err_and(|e| e.to_string().contains("outside the write root"));
+    assert!(refused, "the take is held to what both commands covered");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

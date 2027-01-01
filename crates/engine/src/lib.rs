@@ -445,6 +445,49 @@ fn folders(p: &Value, key: &str) -> std::result::Result<Vec<std::path::PathBuf>,
     folders.ok_or_else(|| format!("'{key}' must be paths"))
 }
 
+/// What playback can reach: the markers, the song's end, the loop, whether it plays, song mode, the audio-record setting,
+/// the seeks that moved the song position and the queued jump with where it goes. Playback advances the position on its
+/// own, so the position is not compared: a change that touches none of these (a mixer level, say) is not a change of reach.
+#[derive(Clone, PartialEq)]
+struct Reach {
+    markers: Vec<Marker>,
+    song_len: Tick,
+    loop_range: Option<(u32, u32)>,
+    playing: bool,
+    song_mode: bool,
+    record_audio: bool,
+    seeks: u64,
+    jump: Option<(f64, f64)>,
+}
+
+/// The folders both lists cover: a folder of one that lies inside a folder of the other is kept, so a parent and its
+/// subfolder cover the subfolder.
+fn overlap(held: &[std::path::PathBuf], granted: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    let mut both = Vec::new();
+    for g in granted {
+        for h in held {
+            if g.starts_with(h) {
+                both.push(g.clone());
+            } else if h.starts_with(g) {
+                both.push(h.clone());
+            }
+        }
+    }
+    both.sort();
+    both.dedup();
+    both
+}
+
+/// The folders a take may use once a command of `granted` has changed what playback reaches: those of `held` that
+/// `granted` also covers, or all of `granted` when nothing is held. A second command only narrows them, never widens.
+fn narrowed(held: Option<&Roots>, granted: &Roots) -> Result<Roots> {
+    let (read, write) = match held {
+        Some(held) => (overlap(held.read(), granted.read()), overlap(held.write(), granted.write())),
+        None => (granted.read().to_vec(), granted.write().to_vec()),
+    };
+    Roots::new(&read, &write).map_err(|e| Error::BadParam(e.to_string()))
+}
+
 /// An error where there are `grants` and they do not give `access` to `path`.
 pub(crate) fn granted(grants: Option<&Roots>, path: impl AsRef<std::path::Path>, access: Access) -> Result<()> {
     grants.map_or(Ok(()), |grants| grants.check(path.as_ref(), access).map(drop).map_err(|e| Error::BadParam(e.to_string())))
@@ -456,8 +499,11 @@ pub struct Session {
     /// The folders an agent may read from and write to. Every file is checked where a command opens
     /// it ([`Self::may_read`], [`Self::may_write`]), whether the command was given it or found it.
     grants: Option<Roots>,
-    /// Those of the last command that changed when audio is recorded: the take can begin much later.
+    /// Those of the last command that changed when audio is recorded, or what playback can reach while it plays (see
+    /// [`Self::reach`]): the take can begin much later. A confined command only narrows them.
     take_grants: Option<Roots>,
+    /// The folders a marker arm of Record kept while it recorded no audio: the take that audio starts later is held to them.
+    marker_grants: Option<Roots>,
     /// Those of the last `file.exit`, for [`Self::take_exit`].
     pub(crate) exit_grants: Option<Roots>,
     /// Those of the last `tools.browserFind`, for [`Self::take_find`].
@@ -610,6 +656,7 @@ impl Session {
             command_guard: None,
             grants,
             take_grants: None,
+            marker_grants: None,
             exit_grants: None,
             find_grants: None,
             viewer: None,
@@ -1316,7 +1363,26 @@ impl Session {
     /// The song passed a record marker: Record is armed, under the grants of the command that made
     /// it so. A stop marker may have stopped the song since, and it stays stopped.
     pub fn record_at_marker(&mut self) -> Result<Value> {
+        // With audio off the arm takes no capture yet: the folders it was made under hold the take that audio starts later.
+        if !self.record_audio {
+            self.marker_grants = self.take_grants.clone();
+        }
         self.held_to(self.take_grants.clone(), |s| s.execute("transport.record", &json!({"on": true, "play": false})))
+    }
+
+    /// What playback can reach now (see [`Reach`]).
+    fn reach(&self) -> Reach {
+        let (playing, seeks, jump) = self.with_renderer(|r| (r.playing, r.seek_count(), r.jump_target()));
+        Reach {
+            markers: self.project.markers.clone(),
+            song_len: self.project.song_len(),
+            loop_range: self.loop_range,
+            playing,
+            song_mode: self.song_mode,
+            record_audio: self.record_audio,
+            seeks,
+            jump,
+        }
     }
 
     /// Whether the song plays with audio recording armed.
@@ -1352,9 +1418,30 @@ impl Session {
             check(id, params)?;
         }
         let (recorded, plan) = (self.records_audio(), self.recording_plan());
-        let result = self.run(id, params);
+        let reach = self.reach();
+        let mut result = self.run(id, params);
         if !recorded && self.recording_plan().is_some_and(|now| Some(now) != plan) {
             self.take_grants = self.grants.clone();
+        }
+        // The folders that a marker arm kept hold the take that audio starts now (see `record_at_marker`), and go once Record is off.
+        if !recorded
+            && self.records_audio()
+            && let Some(folders) = self.marker_grants.take()
+        {
+            self.take_grants = Some(folders);
+        }
+        if !self.live.armed {
+            self.marker_grants = None;
+        }
+        // A confined command that changes what playback reaches while it plays narrows the takes it may start later.
+        if let Some(grants) = self.grants.clone()
+            && self.reach() != reach
+            && self.with_renderer(|r| r.playing)
+        {
+            match narrowed(self.take_grants.as_ref(), &grants) {
+                Ok(narrow) => self.take_grants = Some(narrow),
+                Err(e) => result = Err(e),
+            }
         }
         if result.is_ok() {
             controllers::tweaked(self, id, params);

@@ -660,6 +660,8 @@ pub struct Renderer {
     tps: f64,
     /// Reconstruct playback at a new start, including delayed notes.
     seeked: bool,
+    /// How many seeks moved the song position ([`Renderer::seek_count`]): playback itself does not count.
+    seeks: u64,
     /// Restart overlapping audio clips without reconstructing scheduled notes.
     refresh_audio: bool,
     /// Scheduled notes with their placement's song range and latest possible local note-off.
@@ -943,6 +945,7 @@ struct LiveKey {
 }
 
 impl Renderer {
+    /// A renderer that plays `project` with the sample bank `bank` at `sample_rate`, stopped and at the song's start.
     pub fn new(project: Arc<Project>, bank: Arc<SampleBank>, sample_rate: f32) -> Self {
         // Build the wavetables here, on the caller's thread, rather than on the first note in the audio callback.
         let _ = wavetable::level(0, 0.0);
@@ -963,6 +966,7 @@ impl Renderer {
             pos: 0.0,
             tps: 0.0,
             seeked: true,
+            seeks: 0,
             refresh_audio: false,
             carried: Vec::with_capacity(MAX_LATER),
             loop_range: None,
@@ -1193,7 +1197,9 @@ impl Renderer {
         self.pos
     }
 
+    /// Moves the song position to `tick` (clamped to zero), counting the seek (see [`Renderer::seek_count`]).
     pub fn seek(&mut self, tick: f64) {
+        self.seeks += 1;
         self.move_playhead(self.pos, tick.max(0.0), false);
         self.seeked = true;
         self.jump = None;
@@ -1223,6 +1229,23 @@ impl Renderer {
     /// Whether a record marker was passed since the last call: recording is to start.
     pub fn take_record(&mut self) -> bool {
         std::mem::take(&mut self.record)
+    }
+
+    /// Whether a record marker was passed and no caller has taken it yet (see [`Renderer::take_record`]).
+    pub fn record_pending(&self) -> bool {
+        self.record
+    }
+
+    /// How many seeks have moved the song position. Playback advances the position on its own, so a command that
+    /// asks what it moved reads this count, not the position.
+    pub fn seek_count(&self) -> u64 {
+        self.seeks
+    }
+
+    /// The jump queued for its line and not yet made, as (the line, where it goes): a new jump queued while one waits
+    /// replaces it.
+    pub fn jump_target(&self) -> Option<(f64, f64)> {
+        self.jump
     }
 
     pub fn play(&mut self) {
