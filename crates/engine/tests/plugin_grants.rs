@@ -105,6 +105,7 @@ impl Folders {
     }
 }
 
+/// An installed plugin is loaded for an agent only from the read roots, however the agent reaches it.
 #[test]
 fn an_installed_plugin_is_loaded_for_an_agent_only_from_the_read_roots() {
     scope::isolate();
@@ -369,6 +370,7 @@ fn a_bundle_is_loaded_with_the_file_inside_it(folders: &Folders) {
 /// The folders each look for installed plugins was given.
 static LOOKED: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
 
+/// Only the user's own requests look for installed plugins: the folders each scan was given are recorded here.
 fn only_the_user_looks_for_plugins(folders: &Folders) {
     hosting::set_scanner(Box::new(|folders| LOOKED.lock().unwrap_or_else(PoisonError::into_inner).push(folders)));
     let looks = || std::mem::take(&mut *LOOKED.lock().unwrap_or_else(PoisonError::into_inner));

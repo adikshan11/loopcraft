@@ -3306,6 +3306,7 @@ fn conflicting_oversized_shared_channel_curves_are_omitted_and_export_succeeds()
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Oversized controller curves that agree on a shared channel still count against the event limit.
 #[test]
 fn agreeing_oversized_shared_channel_curves_still_fail_event_limit() {
     let dir = folder("shared-oversized-agree");
