@@ -409,18 +409,29 @@ impl Runner {
                 Do::Repeat(count, body) => {
                     let turns = self.filled(count).and_then(|count| turns(&count)).map_err(fault)?;
                     let outer = self.vars.remove("i");
+                    let mut outcome = Ok(false);
                     for turn in 0..turns {
                         // A turn is a step too: an empty repeat of a billion still ends.
-                        step(s).map_err(fault)?;
+                        if let Err(why) = step(s) {
+                            outcome = Err(fault(why));
+                            break;
+                        }
                         self.vars.insert("i".into(), json!(turn));
-                        if self.block(s, body)? {
-                            return Ok(true);
+                        match self.block(s, body) {
+                            Ok(false) => {}
+                            other => {
+                                outcome = other;
+                                break;
+                            }
                         }
                     }
                     match outer {
                         Some(i) => self.vars.insert("i".into(), i),
                         None => self.vars.remove("i"),
                     };
+                    if outcome? {
+                        return Ok(true);
+                    }
                 }
                 Do::Stop(left, right) => {
                     let (left, right) = (self.filled(left).map_err(fault)?, self.filled(right).map_err(fault)?);
@@ -501,6 +512,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let (program, pending) = (s.controllers.program, s.controllers.outbox.len());
     let (armed, track_edits, mixer_edits) = (s.view.arrange.armed, s.track_edits, s.mixer_edits);
     let (path, dirty, stepped) = (s.path.clone(), s.dirty, s.scripts.stepped);
+    let vars = s.scripts.vars.clone();
     if s.scripts.depth == 0 {
         s.scripts.left = MAX_STEPS;
     }
@@ -512,10 +524,6 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let base = s.scripts.bases.pop().unwrap_or_else(|| before.clone());
     for entry in &runner.entries {
         s.scripts.keep(entry.clone());
-    }
-    let result = runner.vars.get("result").cloned();
-    if typed {
-        s.scripts.vars = std::mem::take(&mut runner.vars);
     }
     let stopped = match outcome {
         Ok(stopped) => stopped,
@@ -533,6 +541,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             s.view.arrange.armed = armed;
             s.controllers.program = program;
             s.controllers.outbox.truncate(pending);
+            s.scripts.vars = vars;
             // Putting back mixer tracks the script renumbered renumbers them again: the meters'
             // peaks gathered meanwhile, and those selected together, are by the script's order.
             if s.mixer_edits != mixer_edits {
@@ -543,6 +552,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(failed(s, fault));
         }
     };
+    let result = runner.vars.get("result").cloned();
+    if typed {
+        s.scripts.vars = runner.vars;
+    }
     // One undo step for all the script did, unless it says otherwise, or it took the project to
     // another file (opened one, saved it under another name): what is undone stays with its file.
     // A script that undid or redid leaves the history as it would be by hand: an undo is no edit.
@@ -586,10 +599,10 @@ fn audit(lines: &[Line], known: &mut BTreeSet<String>, looped: bool, errors: &mu
                 _ => Err(format!("no variable ${name} is set before this line")),
             }
         };
-        let mut filled = |text: &str| fill(text, &mut stand_in);
         match &line.what {
             Do::Run(id, params) => {
-                match filled(params).and_then(|text| parameters(&text).or_else(|why| if params.contains("${") { Ok(json!({})) } else { Err(why) })) {
+                match fill(params, &mut stand_in).and_then(|text| parameters(&text).or_else(|why| if params.contains("${") { Ok(json!({})) } else { Err(why) }))
+                {
                     Err(why) => errors.push(format!("line {at}: {id}: {why}")),
                     Ok(params) => {
                         let takes = crate::COMMANDS.iter().find(|c| c.id == *id).map_or("", |c| c.params);
@@ -603,19 +616,24 @@ fn audit(lines: &[Line], known: &mut BTreeSet<String>, looped: bool, errors: &mu
                 }
             }
             Do::Set(name, value) => {
-                if let Err(why) = filled(value).and_then(|text| json_of(&text)) {
+                if let Err(why) = fill(value, &mut stand_in).and_then(|text| json_of(&text)) {
                     errors.push(format!("line {at}: {why}"));
                 }
                 known.insert(name.clone());
             }
             Do::Repeat(count, body) => {
-                if let Err(why) = filled(count) {
+                if let Err(why) = fill(count, &mut stand_in) {
                     errors.push(format!("line {at}: {why}"));
                 }
                 audit(body, known, true, errors, warnings);
             }
             Do::Stop(left, right) => {
-                if let Err(why) = filled(left).and_then(|_| filled(right)).and_then(|right| json_of(&right)) {
+                let head = left.split('/').next().unwrap_or_default();
+                let checked = fill(left, &mut stand_in)
+                    .and_then(|_| if head.contains("${") { Ok(Value::Null) } else { stand_in(head.trim_start_matches('$')) })
+                    .and_then(|_| fill(right, &mut stand_in))
+                    .and_then(|right| json_of(&right));
+                if let Err(why) = checked {
                     errors.push(format!("line {at}: {why}"));
                 }
             }

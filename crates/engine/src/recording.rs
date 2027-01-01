@@ -708,7 +708,8 @@ fn pick_take(s: &mut Session, p: &Value, alone: bool) -> Result<Value> {
         Some(step) if step < 0.0 => takes.rotate_right(1),
         _ => {
             let at = places.iter().position(|i| *i == chosen).unwrap_or(0);
-            takes[at..].rotate_left(1);
+            let by = (at + 1) % takes.len();
+            takes.rotate_left(by);
         }
     }
     let (last, clips) = (takes.len().saturating_sub(1), &mut s.edit().clips);
@@ -1589,10 +1590,14 @@ mod tests {
         assert!(s.execute("playlist.useTake", &json!({"clip": 99})).is_err() && s.execute("playlist.useTake", &json!({})).is_err());
         // (The one that plays takes the last place: the playlist draws it over the others.)
         assert_eq!(s.execute("playlist.useTake", &json!({"clip": 3})).unwrap()["clip"], 4);
-        assert_eq!(takes(&s, 2), [(0, true, 72000, 0), (96, true, 48000, 120_000), (96, false, 48000, 72000)]);
+        assert_eq!(takes(&s, 2), [(96, true, 48000, 120_000), (0, true, 72000, 0), (96, false, 48000, 72000)]);
         // The take after the one that plays, round to the first, and back to the one before.
         s.execute("playlist.useTake", &json!({"clip": 2, "step": 1})).unwrap();
-        assert_eq!(takes(&s, 2), [(96, true, 48000, 120_000), (96, true, 48000, 72000), (0, false, 72000, 0)]);
+        assert_eq!(takes(&s, 2), [(0, true, 72000, 0), (96, true, 48000, 72000), (96, false, 48000, 120_000)]);
+        s.execute("playlist.useTake", &json!({"clip": 2, "step": 1})).unwrap();
+        assert_eq!(takes(&s, 2), [(96, true, 48000, 72000), (96, true, 48000, 120_000), (0, false, 72000, 0)]);
+        s.execute("playlist.useTake", &json!({"clip": 2, "step": -1})).unwrap();
+        assert_eq!(takes(&s, 2).last(), Some(&(96, false, 48000, 120_000)));
         s.execute("playlist.useTake", &json!({"clip": 2, "step": -1})).unwrap();
         assert_eq!(takes(&s, 2).last(), Some(&(96, false, 48000, 72000)));
         assert_eq!(s.execute("playlist.deleteOtherTakes", &json!({"clip": 4})).unwrap()["clip"], 2);
@@ -1611,6 +1616,47 @@ mod tests {
         assert_eq!(takes(&s, 8), [(300, false, 1000, 0), (0, false, 1000, 0)]);
         s.commit_take(counted(48000 * 60), 0, &Take { lap: Some((0, 1)), ..lap }).unwrap();
         assert_eq!(s.project.clips.len(), 10 + MAX_PASSES);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn choosing_a_take_keeps_the_takes_in_order_for_stepping() {
+        let (mut s, dir) = timed("take-order");
+        let lap = Take { lap: Some((0, 192)), stack: true, ..Take::default() };
+        s.commit_take(counted(48000 * 4), 0, &lap).unwrap();
+        let order = |s: &Session| -> Vec<(usize, bool)> { takes(s, 0).into_iter().map(|(_, muted, _, frame)| (frame, muted)).collect() };
+        let (t1, t2, t3, t4) = (0, 48_000, 96_000, 144_000);
+        assert_eq!(order(&s), [(t1, true), (t2, true), (t3, true), (t4, false)]);
+
+        // Choosing take 2 keeps the cyclic order (3 -> 4 -> 1 -> 2) with take 2 playing on top.
+        assert_eq!(s.execute("playlist.useTake", &json!({"clip": 1})).unwrap()["clip"], 3);
+        assert_eq!(order(&s), [(t3, true), (t4, true), (t1, true), (t2, false)]);
+
+        // Stepping forward cycles 3 -> 4 -> 1 -> 2.
+        for expected in [
+            [(t4, true), (t1, true), (t2, true), (t3, false)],
+            [(t1, true), (t2, true), (t3, true), (t4, false)],
+            [(t2, true), (t3, true), (t4, true), (t1, false)],
+            [(t3, true), (t4, true), (t1, true), (t2, false)],
+        ] {
+            s.execute("playlist.useTake", &json!({"clip": 0, "step": 1})).unwrap();
+            assert_eq!(order(&s), expected);
+        }
+
+        // Choosing the already-playing take leaves the order and playing take unchanged.
+        assert_eq!(s.execute("playlist.useTake", &json!({"clip": 3})).unwrap()["clip"], 3);
+        assert_eq!(order(&s), [(t3, true), (t4, true), (t1, true), (t2, false)]);
+
+        // Stepping backward cycles 1 -> 4 -> 3 -> 2.
+        for expected in [
+            [(t2, true), (t3, true), (t4, true), (t1, false)],
+            [(t1, true), (t2, true), (t3, true), (t4, false)],
+            [(t4, true), (t1, true), (t2, true), (t3, false)],
+            [(t3, true), (t4, true), (t1, true), (t2, false)],
+        ] {
+            s.execute("playlist.useTake", &json!({"clip": 0, "step": -1})).unwrap();
+            assert_eq!(order(&s), expected);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

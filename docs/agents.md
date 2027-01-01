@@ -51,9 +51,12 @@ in `recordings/` beside it. These are held to the roots like the files you name:
   changing it also changes the desktop app.
 - While a take is open or armed, a confined request may not replace the project (`file.new`, `file.open`
   and the like are refused): the take is committed to the project it started in. A take is held to the
-  folders of the confined command that started playback or changed what playback reaches while it plays,
-  and each later confined command only narrows them. A marker arm of Record with audio off keeps its folders
-  for the take that audio starts later, even when audio is then enabled by a command that is not confined.
+  folders of the confined command that started playback or changed what playback reaches (the markers, the
+  loop, song mode, the jump quantization, a seek or a queued jump, also while paused), and each later confined
+  command only narrows them. A command that is not confined begins a take with those folders still in force.
+  The folders end when Record is disarmed, so a pause does not end them. A marker arm of Record with audio off
+  keeps its folders for the take that audio starts later, even when audio is then enabled by a command that
+  is not confined.
 
 Over the bridge the app does these checks, for clicks, keys and screenshots as well; an app too old
 to do so refuses the request. While clicks and keys play, the same holds for what the user does. What waits

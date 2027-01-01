@@ -1261,3 +1261,49 @@ fn only_a_command_change_to_what_playback_reaches_counts_as_a_change() {
     let started = Reach { playing: false, ..base.clone() };
     assert!(Reach { playing: true, ..started.clone() }.changed_by_command(&started), "starting playback narrows");
 }
+
+/// A confined change of the jump quantization while the song plays narrows the take: the quantization sets the line a jump
+/// marker lands on, so the desktop command that begins the take is held to the folders the change was made under.
+#[test]
+fn a_confined_jump_quantization_change_narrows_the_take() {
+    let dir = autosave::data_dir().unwrap();
+    let (inside, other) = (dir.join("inside"), dir.join("other"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = Session { path: Some(inside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    run(&mut s, "marker.add", json!({"tick": 960, "kind": "record"}));
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    run(&mut s, "transport.play", json!({}));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+    run(&mut s, "playlist.quantizeJumps", json!({"value": "bar"}));
+    s.hold_to(None);
+    run(&mut s, "options.recordAudio", json!({"on": true}));
+    s.record_at_marker().unwrap();
+    let refused = s.take_file().is_err_and(|e| e.to_string().contains("outside the write root"));
+    assert!(refused, "the quantization change held the take to the other folders");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A take narrowed by a confined seek survives a pause and a desktop resume: the pause ends nothing, and the desktop command
+/// that restarts playback keeps the narrowed folders until Record is disarmed.
+#[test]
+fn a_take_narrowed_by_a_seek_survives_a_pause_and_a_desktop_resume() {
+    let dir = autosave::data_dir().unwrap();
+    let (inside, other) = (dir.join("inside"), dir.join("other"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = Session { path: Some(inside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    run(&mut s, "marker.add", json!({"tick": 960, "kind": "record"}));
+    run(&mut s, "options.recordAudio", json!({"on": true}));
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    run(&mut s, "transport.play", json!({}));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+    run(&mut s, "transport.seek", json!({"tick": 1600}));
+    s.hold_to(None);
+    s.with_renderer(|r| r.pause());
+    run(&mut s, "transport.play", json!({}));
+    s.record_at_marker().unwrap();
+    let refused = s.take_file().is_err_and(|e| e.to_string().contains("outside the write root"));
+    assert!(refused, "the seek's narrowed folders still hold the take after a pause and a resume");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

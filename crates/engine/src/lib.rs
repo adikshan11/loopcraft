@@ -446,8 +446,9 @@ fn folders(p: &Value, key: &str) -> std::result::Result<Vec<std::path::PathBuf>,
 }
 
 /// What playback can reach: the markers, the song's end, the loop, whether it plays, song mode, the audio-record setting,
-/// the seeks that moved the song position and the queued jump with where it goes. Playback advances the position on its
-/// own, so the position is not compared: a change that touches none of these (a mixer level, say) is not a change of reach.
+/// the seeks that moved the song position, the queued jump with where it goes, and the quantization that jumps wait for
+/// (it sets the line a jump marker lands on). Playback advances the position on its own, so the position is not compared:
+/// a change that touches none of these (a mixer level, say) is not a change of reach.
 #[derive(Clone, PartialEq)]
 struct Reach {
     markers: Vec<Marker>,
@@ -458,6 +459,7 @@ struct Reach {
     record_audio: bool,
     seeks: u64,
     jump: Option<(f64, f64)>,
+    jumps: loopcraft_project::perform::Quantize,
 }
 
 impl Reach {
@@ -474,6 +476,7 @@ impl Reach {
             || self.seeks != before.seeks
             || (!before.playing && self.playing)
             || (self.jump.is_some() && self.jump != before.jump)
+            || self.jumps != before.jumps
     }
 }
 
@@ -1394,6 +1397,7 @@ impl Session {
             record_audio: self.record_audio,
             seeks,
             jump,
+            jumps: self.project.jumps,
         }
     }
 
@@ -1429,22 +1433,22 @@ impl Session {
         if let Some(check) = &self.command_guard {
             check(id, params)?;
         }
-        let (recorded, plan) = (self.records_audio(), self.recording_plan());
+        let (recorded, plan, armed) = (self.records_audio(), self.recording_plan(), self.live.armed);
         let reach = self.reach();
         let mut result = self.run(id, params);
         let now = self.reach();
-        // Playback that starts now starts a new take: the folders of an earlier take do not carry into it.
-        if !reach.playing && now.playing {
+        // Disarming Record ends the take: the folders it was held to go with it. A pause or a seek keeps them.
+        if armed && !self.live.armed {
             self.take_grants = None;
         }
         if !recorded && self.recording_plan().is_some_and(|plan_now| Some(plan_now) != plan) {
-            // A take that begins under a confined command is held to its folders, and never wider than the takes narrowed before.
-            match self.grants.clone() {
-                None => self.take_grants = None,
-                Some(grants) => match narrowed(self.take_grants.as_ref(), &grants) {
+            // A take that begins is held to the folders of a confined command, and never wider than the ones already
+            // narrowed for it. A desktop command that begins it keeps those narrowed folders.
+            if let Some(grants) = self.grants.clone() {
+                match narrowed(self.take_grants.as_ref(), &grants) {
                     Ok(narrow) => self.take_grants = Some(narrow),
                     Err(e) => result = Err(e),
-                },
+                }
             }
         }
         // The folders that a marker arm kept hold the take that audio starts now (see `record_at_marker`), and go once Record is off.
@@ -1457,9 +1461,11 @@ impl Session {
         if !self.live.armed {
             self.marker_grants = None;
         }
-        // A confined command that changes what playback reaches while it plays narrows the takes it may start later.
+        // A confined command that changes what playback reaches narrows the takes it may start later. A seek or a queued
+        // jump counts while paused too: playback resumes from there.
+        let moved = now.seeks != reach.seeks || now.jump != reach.jump;
         if let Some(grants) = self.grants.clone()
-            && (reach.playing || now.playing)
+            && (reach.playing || now.playing || moved)
             && now.changed_by_command(&reach)
         {
             match narrowed(self.take_grants.as_ref(), &grants) {
