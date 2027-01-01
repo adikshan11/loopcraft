@@ -7,13 +7,16 @@ use std::io::Read;
 use std::path::Path;
 
 use loopcraft_audio::{PlayMode, song_secs, ticks_to_secs};
-use loopcraft_audiofile::{MP3_BITRATES, MP3_RATES, OGG_BITRATES, WavFormat, dither, encode_flac, encode_mp3, encode_ogg, encode_wav, mark_wav, zip};
+use loopcraft_audiofile::{
+    MP3_BITRATES, MP3_RATES, OGG_BITRATES, WavFormat, dither, encode_flac, encode_mp3, encode_ogg, encode_wav, mark_wav, try_encode_wav, zip,
+};
 use loopcraft_dsp::{AudioBuffer, db_to_gain};
 use loopcraft_project::{ClipSource, Plugin, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::commands::{Command, cmd, flag, no_history, path_of};
+use crate::destination::Destination;
 use crate::jobs::{self, Part, RenderJob, Source};
 use crate::unpack::Unpack;
 use crate::{Error, Result, Session};
@@ -356,7 +359,11 @@ pub(crate) fn export_as_named(s: &mut Session, p: &Value) -> Result<Value> {
 /// that sounds ([`Split`]), so effects and levels are as heard.
 pub(crate) fn export(s: &mut Session, p: &Value, format: Format, split: Split) -> Result<Value> {
     let path = path_of(p)?;
+    s.may_write(path)?;
     let o = RenderOptions { format, split, ..RenderOptions::default() }.with(p)?;
+    if o.split == Split::Single {
+        s.destination(path)?;
+    }
     if o.format == Format::Midi {
         if flag(p, "background")? == Some(true) {
             return Err(Error::BadParam("background export requires an audio format".into()));
@@ -366,7 +373,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, format: Format, split: Split) -
         let split = if o.one_track { "single" } else { "byChannel" };
         let notes = json!({"path": path, "mode": mode, "expand": o.expand, "split": split});
         // Without a `format` the name is replaced, as by audio; asking for MIDI writes through a link.
-        let publish: crate::midiio::Publish = if p["format"].is_null() { jobs::replace_name } else { craft_atomic::atomic_write };
+        let publish: crate::midiio::Publish = if p["format"].is_null() { Destination::replace } else { Destination::write };
         return crate::midiio::export_midi_with(s, &notes, publish);
     }
     let (mode, span) = o.span(s)?;
@@ -377,10 +384,16 @@ pub(crate) fn export(s: &mut Session, p: &Value, format: Format, split: Split) -
     check_length(s, seconds, o.sample_rate)?;
     let label = format!("Export {}", Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path));
     let made = jobs::run(s, p, label, None, |s| {
-        let mut project = s.hearable(&s.project);
+        let mut project = (*s.project).clone();
         if !o.insert_fx {
             // Only the render's copy: the master's own effects are `master_fx`'s to leave out.
             project.mixer.iter_mut().skip(1).for_each(|insert| insert.effects.clear());
+        }
+        if !o.master_fx
+            && o.split == Split::Single
+            && let Some(master) = project.mixer.first_mut()
+        {
+            master.effects.clear();
         }
         let (parts, folder) = if o.split == Split::Single {
             (vec![Part { file: path.to_string(), ..Part::default() }], None)
@@ -388,7 +401,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, format: Format, split: Split) -
             (stems(&project, &o, path), Some(path.to_string()))
         };
         let source = Source { project, bank: s.bank(), sample_rate: o.sample_rate, mode, span: Some(span), tail: o.tail_secs(), seconds };
-        Ok(RenderJob::export(source, o, parts, folder))
+        RenderJob::export(s, source, o, parts, folder)
     })?;
     Ok(made.value)
 }
@@ -404,8 +417,7 @@ fn stems(project: &Project, o: &RenderOptions, path: &str) -> Vec<Part> {
     let file = |number: usize, name: &str| {
         // File names come from channel, insert and track names: keep only what every file system accepts.
         let name: String = name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' { c } else { '_' }).collect();
-        // Joined as a path, not with a slash: a Windows extended-length folder does not take one.
-        Path::new(path).join(format!("{number:02} {}.{extension}", name.trim())).to_string_lossy().into_owned()
+        format!("{path}/{number:02} {}.{extension}", name.trim())
     };
     if o.split == Split::Lanes {
         // An unmuted track with a clip that plays sound (not only automation) gets a file.
@@ -464,6 +476,13 @@ fn samplers(project: &mut Project) -> impl Iterator<Item = &mut String> {
     project.plugins_mut().flat_map(Plugin::files_mut)
 }
 
+/// The loaded audio of the file `path` as a float WAV, which loses nothing: the markers it was
+/// loaded with go into it as cue points. None where no audio of it is loaded.
+pub(crate) fn loaded_wav(s: &Session, path: &str) -> Option<std::result::Result<Vec<u8>, String>> {
+    let markers = s.bank.markers.get(path).map_or(&[][..], |at| &at[..]);
+    s.sample(path).map(|audio| try_encode_wav(audio, WavFormat::Float32).and_then(|wav| mark_wav(wav, markers)).map_err(|e| e.to_string()))
+}
+
 /// Points at `target` each sample that named the member `name` in the packaged project. It goes by
 /// what the samples were, not what they are now: with a relative package path, a sample already
 /// pointed at its unpacked file can read like a later member's name.
@@ -471,17 +490,15 @@ fn point<'a>(samples: impl Iterator<Item = &'a mut String>, packaged: &[String],
     samples.zip(packaged).filter(|(_, was)| *was == name).for_each(|(sample, _)| *sample = target.to_owned());
 }
 
-/// Exports the project and every readable sample inside the read roots to a zip package.
 fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     let mut path = path_of(p)?.to_string();
     if Path::new(&path).extension().is_none() {
         path += ".zip";
     }
-    s.check_write(Path::new(&path))?;
     // What the plugins' own editors changed since they loaded, as Save keeps it, in a copy: the
     // open project is not edited (no undo step, no unsaved work).
     let mut project = (*s.project).clone();
-    let (_, too_large) = crate::hosting::store_heard(s, &mut project);
+    let (_, too_large) = s.with_renderer(|r| r.hosts()).store_or_name(&mut project);
     let mut entries: Vec<(String, Vec<u8>)> = vec![(PROJECT_ENTRY.to_string(), Vec::new())];
     // original path → packaged name: a sample several channels share is packed once.
     let mut packed = std::collections::HashMap::<String, String>::new();
@@ -492,11 +509,6 @@ fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
             sample.clone_from(name);
             continue;
         }
-        // Refuse samples outside the read roots before touching disk or falling back to memory.
-        if let Err(e) = s.check_read(Path::new(sample.as_str())) {
-            warnings.push(format!("{sample}: {e} (left out of the package)"));
-            continue;
-        }
         // File names come from the user's disk: keep only what every file system and unzipper accepts.
         let mut file: String = Path::new(sample.as_str())
             .file_name()
@@ -505,23 +517,20 @@ fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
             .chars()
             .map(|c| if c.is_alphanumeric() || " -_.".contains(c) { c } else { '_' })
             .collect();
+        if let Err(refused) = s.may_export(sample) {
+            warnings.push(format!("{refused} (left out of the package)"));
+            continue;
+        }
         // The file as it is on disk. A sample that only lives in memory (the web app), or whose
-        // file has gone since it was loaded, is written as a float WAV, which loses nothing: the
-        // markers it was loaded with go into it as cue points.
-        let bytes = match (crate::read_file(sample.as_str()), s.sample(sample)) {
-            (Ok(bytes), _) => bytes,
-            (Err(_), Some(audio)) => {
-                file += ".wav";
-                let markers = s.bank.markers.get(sample.as_str()).map_or(&[][..], |at| &at[..]);
-                match mark_wav(encode_wav(audio, WavFormat::Float32), markers) {
-                    Ok(bytes) => bytes,
-                    Err(e) => {
-                        warnings.push(format!("{sample}: {e} (left out of the package)"));
-                        continue;
-                    }
-                }
-            }
-            (Err(e), None) => {
+        // file has gone since it was loaded, or may not be read, is written as it was loaded.
+        let from_disk = s.may_read(sample.as_str()).map_err(|e| e.to_string()).and_then(|()| crate::read_file(sample.as_str()).map_err(|e| e.to_string()));
+        let bytes = from_disk.or_else(|unread| {
+            file += ".wav";
+            loaded_wav(s, sample).unwrap_or(Err(unread))
+        });
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(e) => {
                 warnings.push(format!("{sample}: {e} (left out of the package)"));
                 continue;
             }
@@ -540,8 +549,7 @@ fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     }
     let bytes = zip::write(&entries).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     check_package_size(bytes.len() as u64, limit).map_err(|e| Error::Io(format!("{path}: {e}")))?;
-    // Atomic: a failed export never truncates an existing package.
-    craft_atomic::atomic_write(std::path::Path::new(&path), &bytes).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    s.destination(&path)?.write(&bytes)?;
     Ok(json!({"path": path, "samples": entries.len() - 1, "bytes": bytes.len(), "warnings": warnings}))
 }
 
@@ -565,14 +573,10 @@ fn read_package(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Opens a zipped loop package, unpacking its samples beside the package when the write roots allow it.
 pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
-    // Refused before anything is unpacked: a package's samples are written to a folder beside it.
-    s.check_replacement()?;
     let path = path_of(p)?;
-    s.check_read(Path::new(path))?;
-    let beside = Path::new(path).parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let io = |e: &dyn std::fmt::Display| Error::Io(format!("{path}: {e}"));
+    s.may_read(path)?;
     let bytes = read_package(Path::new(path), limit).map_err(|e| io(&e))?;
     let mut archive = zip::open_validated(&bytes).map_err(|e| io(&e))?;
     let json = archive.read(PROJECT_ENTRY).map_err(|e| io(&e))?.ok_or_else(|| io(&format_args!("not a LoopCraft package (no {PROJECT_ENTRY} inside)")))?;
@@ -592,8 +596,7 @@ pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> 
         let into = match &mut unpack {
             Some(into) => into,
             None => {
-                // Only check write access when the package actually needs to unpack samples.
-                s.check_write_dir(beside)?;
+                s.may_write(crate::autosave::folder_of(Path::new(path)).unwrap_or(Path::new(path)))?;
                 unpack.insert(Unpack::new(Path::new(path), stem).map_err(|e| io(&format_args!("cannot make a folder to unpack into: {e}")))?)
             }
         };
@@ -728,7 +731,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A convolution reverb echoes its impulse response file, which a package carries.
     #[test]
     fn a_convolution_reverb_echoes_its_impulse_response_file_which_packages_carry() {
         let dir = temp("impulse");
@@ -865,31 +867,6 @@ mod tests {
         let json = serde_json::to_vec(&project).unwrap();
         let entries: Vec<(&str, &[u8])> = std::iter::once((PROJECT_ENTRY, json.as_slice())).chain(samples.iter().copied()).collect();
         std::fs::write(path, zip::write(&entries).unwrap()).unwrap();
-    }
-
-    /// The names in a folder, sorted.
-    fn names_in(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-        names.sort();
-        names
-    }
-
-    /// With a take open, a confined open of a zip is refused before anything is unpacked: the folder keeps exactly the
-    /// names it had, and no unpacked folder appears beside the zip.
-    #[test]
-    fn a_refused_open_of_a_zip_during_a_take_leaves_the_folder_as_it_was() {
-        let dir = temp("open-refused-take");
-        let path = dir.join("song.zip");
-        let a = encode_wav(&tone(220.0), WavFormat::Pcm16);
-        package_of(&path, &[("samples/a.wav", a.as_slice())]);
-        let before = names_in(&dir);
-        let roots = || Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
-        let mut s = Session { read_roots: roots(), write_roots: roots(), ..Session::default() };
-        s.set_take_open(true);
-        assert!(s.execute("file.openZip", &json!({"path": path.to_str().unwrap()})).is_err(), "a refused open is an error");
-        assert_eq!(names_in(&dir), before, "the folder keeps exactly the names it had");
-        assert!(!dir.join("song_unpacked").exists(), "nothing is unpacked beside the zip");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1337,7 +1314,7 @@ mod tests {
     fn installed(name: &str, uid: u64, instrument: bool) -> Plugin {
         let hosted = loopcraft_project::Hosted {
             format: loopcraft_project::Format::Vst3,
-            path: std::env::temp_dir().join("x.vst3").to_string_lossy().into_owned(),
+            path: "x.vst3".into(),
             id: name.into(),
             name: name.into(),
             uid,
@@ -1544,7 +1521,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Playlist markers become cue points of a WAV file when asked.
     #[test]
     fn playlist_markers_become_cue_points_of_a_wav_file_when_asked() {
         let (mut s, dir) = demo();
@@ -1579,7 +1555,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Cue points sit where skips, jumps and stops take the song.
     #[test]
     fn cue_points_sit_where_skips_jumps_and_stops_take_the_song() {
         let (mut s, dir) = demo();
@@ -1650,7 +1625,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// WAV channels keep both sides, mix them, or keep one in mixes and stems.
     #[test]
     fn wav_channels_keep_both_sides_mix_them_or_keep_one_in_mixes_and_stems() {
         let dir = temp("channels");
@@ -1747,7 +1721,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Stems add up to the mix.
     #[test]
     fn stems_add_up_to_the_mix() {
         let (mut s, dir) = demo();
@@ -1803,7 +1776,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Playlist track stems line up, and part lanes that share a channel stay apart.
     #[test]
     fn playlist_track_stems_line_up_and_part_lanes_that_share_a_channel() {
         let (mut s, dir) = demo();
@@ -1844,7 +1816,7 @@ mod tests {
         let lane_options = [options, json!({"split": "lanes"})];
         let out = export(&mut s, "file.export", &dir.join("lanes"), &lane_options);
         let files: Vec<&str> = out["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
-        let names: Vec<&str> = files.iter().map(|f| std::path::Path::new(f).file_name().unwrap().to_str().unwrap()).collect();
+        let names: Vec<&str> = files.iter().map(|f| f.rsplit('/').next().unwrap()).collect();
         assert_eq!(names, ["01 Lane A.wav", "02 Track 2.wav"], "{out}");
         let (a, b) = (read(files[0]), read(files[1]));
         assert!(a.frames() == mix.frames() && b.frames() == mix.frames(), "every file runs from the start of the song");

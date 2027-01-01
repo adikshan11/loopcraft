@@ -12,7 +12,6 @@ macro_rules! outln {
     };
 }
 
-mod access;
 mod args;
 mod craft;
 mod error;
@@ -24,7 +23,7 @@ use std::path::Path;
 
 use clap::CommandFactory;
 use loopcraft_audiofile::{WavFormat, decode, encode_wav};
-use loopcraft_automation::{Backend, Bridge, Headless, serve};
+use loopcraft_automation::{Backend, Bridge, Headless, access, serve};
 use loopcraft_engine::package::{Format, Range, RenderOptions, Split, Tail};
 use loopcraft_engine::{COMMANDS, Session};
 use serde_json::{Value, json};
@@ -85,7 +84,11 @@ fn dispatch(command: Command, out: &mut dyn Write, err: &mut dyn Write) -> Resul
 
 /// The session a subcommand works on: `--demo`, a project file, or a new project.
 fn open(source: &SourceArgs, err: &mut dyn Write) -> Result<Session, CliError> {
-    let mut session = Session::default();
+    open_in(Session::default(), source, err)
+}
+
+/// `session` with the demo or the project that `source` names, opened as its commands open one.
+fn open_in(mut session: Session, source: &SourceArgs, err: &mut dyn Write) -> Result<Session, CliError> {
     if let Some(name) = &source.demo {
         session.execute("file.openDemo", &json!({"name": name}))?;
     } else if let Some(path) = &source.project {
@@ -296,8 +299,12 @@ fn convert_notes(args: &ConvertArgs, (input, output): (Kind, Kind), out: &mut dy
     Ok(())
 }
 
-/// Serves the MCP server over stdio, either headless or bridged to a running app, confined to
-/// the required automation read and write roots.
+/// A session whose commands read and write inside `roots` only.
+fn restricted(roots: craft_mcp::roots::Roots) -> Session {
+    let grants = roots.clone();
+    Session::held(grants).with_command_guard(move |id, params| access::check(&roots, id, params).map_err(loopcraft_engine::Error::BadParam))
+}
+
 fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
     let roots = craft_mcp::roots::Roots::required(&args.automation_read_root, &args.automation_write_root).map_err(|e| CliError::Remote(e.to_string()))?;
     if let Some(path) = &args.source.project {
@@ -305,29 +312,15 @@ fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
     }
     let mut backend: Box<dyn Backend> = match args.bridge {
         Some(port) => {
-            let abs =
-                |dirs: &[std::path::PathBuf]| dirs.iter().map(std::path::absolute).collect::<Result<Vec<_>, _>>().map_err(|e| CliError::Remote(e.to_string()));
-            Box::new(access::Scoped {
-                read: abs(&args.automation_read_root)?,
-                write: abs(&args.automation_write_root)?,
-                roots,
-                backend: Box::new(
-                    Bridge::connect(port, &args.auth.token()?)
-                        .map_err(|source| CliError::Connect { port, source: std::io::Error::other(source) })
-                        .inspect_err(|_| outln!(err, "start it with `loopcraft --control {port}`"))?,
-                ),
-            })
+            let bridge = Bridge::connect(port, &args.auth.token()?)
+                .map_err(|source| CliError::Connect { port, source: std::io::Error::other(source) })
+                .inspect_err(|_| outln!(err, "start it with `loopcraft --control {port}`"))?;
+            let scoped = access::Scoped::new(Box::new(bridge), roots, &args.automation_read_root, &args.automation_write_root);
+            Box::new(scoped.map_err(|e| CliError::Remote(e.to_string()))?)
         }
         None => {
-            // Attach roots before opening a startup project so zip extraction and asset loading
-            // are confined immediately while synth-only zips in read-only roots remain allowed.
-            let mut session = Session::default().with_read_roots(roots.clone()).with_write_roots(roots.clone());
-            if let Some(name) = &args.source.demo {
-                session.execute("file.openDemo", &json!({"name": name}))?;
-            } else if let Some(path) = &args.source.project {
-                open_project(&mut session, path, err)?;
-            }
-            Box::new(Headless(session.with_command_guard(move |id, params| access::check(&roots, id, params).map_err(loopcraft_engine::Error::BadParam))))
+            // Held from the start: opening the project writes files too.
+            Box::new(Headless(open_in(restricted(roots), &args.source, err)?))
         }
     };
     serve(backend.as_mut(), BufReader::new(std::io::stdin()), std::io::stdout()).map_err(CliError::Serve)

@@ -4,6 +4,8 @@
 //! adds the UI tools: finding controls, clicking, dragging, typing and screenshots.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod access;
+
 use std::io::{BufRead, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -22,15 +24,10 @@ pub trait Backend {
 pub struct Headless(pub Session);
 
 impl Backend for Headless {
-    /// Answers a control-protocol method on the headless session or explains how to bridge to the app.
     fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         self.0
             .control(method, params)
-            .unwrap_or_else(|| {
-                Err(format!(
-                    "'{method}' needs the running app: start `loopcraft --control 9878 --control-token-file token.txt`, then use `loopcraft-cli mcp --automation-read-root <DIR> --automation-write-root <DIR> --bridge 9878 --control-token-file token.txt`"
-                ))
-            })
+            .unwrap_or_else(|| Err(format!("'{method}' needs the running app: start `loopcraft --control 9878`, then use `loopcraft-cli mcp --bridge 9878 --control-token <the token it printed>`")))
     }
 }
 

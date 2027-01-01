@@ -2754,7 +2754,6 @@ mod tests {
         }
     }
 
-    /// Copied patterns are kept when the project is saved and opened again.
     #[test]
     fn copied_patterns_survive_reopening_the_project() {
         let mut s = Session::default();

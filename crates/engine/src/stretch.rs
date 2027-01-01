@@ -355,15 +355,7 @@ mod tests {
     /// The default project with an installed instrument of `uid` on its first channel.
     fn with_plugin(uid: u64) -> Arc<Project> {
         let mut p = Project::default();
-        p.channels[0].plugin = loopcraft_project::Plugin::of_hosted(
-            loopcraft_project::Hosted {
-                path: std::env::temp_dir().join("synth.clap").to_string_lossy().into_owned(),
-                id: "synth".into(),
-                uid,
-                ..Default::default()
-            },
-            true,
-        );
+        p.channels[0].plugin = loopcraft_project::Plugin::of_hosted(loopcraft_project::Hosted { id: "synth".into(), uid, ..Default::default() }, true);
         Arc::new(p)
     }
 

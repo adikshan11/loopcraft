@@ -2192,7 +2192,7 @@ fn a_previewed_file_plays_its_notes_at_its_timing_and_changes_nothing() {
     };
     let path = saved(&dir, "two.mid", &two);
 
-    let (audio, info) = preview(&path).unwrap();
+    let (audio, info) = preview(&Session::default(), &path).unwrap();
     assert_eq!(info["notes"], 2);
     let rate = f64::from(audio.sample_rate);
     let span = |from: f64, to: f64| &audio.channels[0][(from * rate) as usize..(to * rate) as usize];
@@ -2238,9 +2238,9 @@ fn preview_keeps_sub_project_tick_notes_and_tempo_changes() {
             tracks: vec![Track { notes: vec![note(0, 120, 69, 100, 0)], ..Track::default() }],
             ..Smf::default()
         };
-        let (first, _) = preview(&saved(&dir, "first.mid", &smf)).unwrap();
+        let (first, _) = preview(&Session::default(), &saved(&dir, "first.mid", &smf)).unwrap();
         smf.tracks[0].notes.push(note(second, 120, 81, 100, 0));
-        let (both, _) = preview(&saved(&dir, "both.mid", &smf)).unwrap();
+        let (both, _) = preview(&Session::default(), &saved(&dir, "both.mid", &smf)).unwrap();
         // 120 BPM up to the change, then 60. The second tone starts with a zero sample.
         let onset = ((0.5 * f64::from(change) + f64::from(second - change)) / f64::from(ppq) * f64::from(PREVIEW_RATE)) as usize;
         assert_eq!(&first.channels[0][..=onset], &both.channels[0][..=onset]);
@@ -2720,7 +2720,6 @@ fn an_as_heard_layer_left_no_room_by_its_parents_arpeggio_starts_nothing_at_a_cu
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// An as-heard layered arpeggio that plays off the keyboard stays silent through a cut.
 #[test]
 fn an_as_heard_layered_arpeggio_that_plays_off_the_keyboard_stays_silent_through_a_cut() {
     let dir = folder("cut-layer-off-keys");
@@ -2746,65 +2745,6 @@ fn an_as_heard_layered_arpeggio_that_plays_off_the_keyboard_stays_silent_through
     run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 12}));
     assert_eq!(keys(&mut s), whole, "the cut starts nothing the unsliced chord does not play");
     std::fs::remove_dir_all(dir).unwrap();
-}
-
-/// A confined import into a new project is refused while a take is open, through the view's choose-and-import and the file
-/// command, and leaves the project as it was. The file holds one part, so both reach the replacement.
-#[test]
-fn a_confined_midi_import_as_a_new_project_is_refused_while_a_take_is_open() {
-    let dir = folder("midi-new-project-refused");
-    let path = dir.join("one.mid");
-    std::fs::write(&path, raw_midi(96, &[vec![(0, &[0x90, 60, 100][..]), (96, &[0x80, 60, 0][..])]])).unwrap();
-    let roots = || Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
-    let mut s =
-        Session { path: Some(dir.join("song.loopproj").to_str().unwrap().to_string()), read_roots: roots(), write_roots: roots(), ..Session::default() };
-    s.set_take_open(true);
-    let before = s.project.clone();
-    let chosen = s.execute("view.midiImport", &json!({"path": path.to_str().unwrap(), "mode": "newProject", "choose": true}));
-    assert!(chosen.is_err(), "the view's choose-and-import is refused: {chosen:?}");
-    assert!(std::sync::Arc::ptr_eq(&s.project, &before), "the view's import leaves the project it had");
-    let imported = s.execute("file.importMidi", &json!({"path": path.to_str().unwrap(), "mode": "newProject"}));
-    assert!(imported.is_err(), "the file command is refused: {imported:?}");
-    assert!(std::sync::Arc::ptr_eq(&s.project, &before), "the file command leaves the project it had");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A refused new-project import reads no SoundFont into the session: the font it named stays uncached, and the project
-/// stays as it was. The font is a real one, so an import that cached it first would have done so.
-#[test]
-fn a_refused_new_project_import_caches_no_soundfont() {
-    let dir = folder("midi-new-project-font-refused");
-    let path = dir.join("one.mid");
-    std::fs::write(&path, raw_midi(96, &[vec![(0, &[0x90, 60, 100][..]), (96, &[0x80, 60, 0][..])]])).unwrap();
-    let font = dir.join("gm.sf2");
-    std::fs::write(&font, crate::tests::sf2_fixture::tiny()).unwrap();
-    let font_name = font.to_str().unwrap().to_string();
-    let roots = || Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
-    let mut s =
-        Session { path: Some(dir.join("song.loopproj").to_str().unwrap().to_string()), read_roots: roots(), write_roots: roots(), ..Session::default() };
-    s.set_take_open(true);
-    let before = s.project.clone();
-    assert!(s.soundfont(&font_name).is_none(), "nothing is cached before the import");
-    let imported = s.execute("file.importMidi", &json!({"path": path.to_str().unwrap(), "mode": "newProject", "soundfont": font_name}));
-    assert!(imported.is_err(), "the refused import is an error: {imported:?}");
-    assert!(s.soundfont(&font_name).is_none(), "the refused import caches no font into the session");
-    assert!(std::sync::Arc::ptr_eq(&s.project, &before), "the project stays as it was");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// An import into a pattern is not a project replacement: it is allowed while a take is open.
-#[test]
-fn a_confined_midi_import_into_a_pattern_is_allowed_while_a_take_is_open() {
-    let dir = folder("midi-into-pattern-armed");
-    let path = dir.join("one.mid");
-    std::fs::write(&path, raw_midi(96, &[vec![(0, &[0x90, 60, 100][..]), (96, &[0x80, 60, 0][..])]])).unwrap();
-    let roots = || Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
-    let mut s =
-        Session { path: Some(dir.join("song.loopproj").to_str().unwrap().to_string()), read_roots: roots(), write_roots: roots(), ..Session::default() };
-    s.set_take_open(true);
-    let imported = s.execute("file.importMidi", &json!({"path": path.to_str().unwrap(), "mode": "intoPattern"}));
-    assert!(imported.is_ok(), "an import into a pattern is not refused while a take is open: {imported:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn add_hold_curve(p: &mut Project, track: usize, start: u32, len: u32, target: Target, points: &[(u32, f32)]) -> usize {

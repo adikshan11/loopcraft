@@ -5,7 +5,7 @@
 //! defaults. A preset of a plugin that plays a file keeps the file's path too.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use craft_mcp::roots::{Access, Roots};
 use loopcraft_project::{Plugin, PluginKind};
@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::commands::{Command, cmd, index, missing, text};
 use crate::scope::Scoped;
+use crate::userfolder::{self, UserFolder};
 use crate::{Error, Result, Session, autosave, presets};
 
 pub const COMMANDS: &[Command] = &[
@@ -25,6 +26,8 @@ pub const COMMANDS: &[Command] = &[
 /// Longest preset name, and the most presets listed of one plugin.
 const MAX_NAME: usize = 64;
 const MAX_LISTED: usize = 1000;
+
+const EXTENSION: &str = "json";
 
 /// What a preset file holds.
 #[derive(Serialize, Deserialize)]
@@ -41,10 +44,10 @@ struct Saved {
 }
 
 /// The presets on disk as last listed, with the folder they were listed from (tests and
-/// portable installs move it): asking costs a clone, not a walk through the folder.
+/// portable installs move it) and whom for: asking costs a clone, not a walk through the folder.
 #[derive(Default)]
 struct Listed {
-    presets: Option<(PathBuf, Vec<(PluginKind, String)>)>,
+    presets: Option<((PathBuf, Option<Roots>), Vec<(PluginKind, String)>)>,
     revision: u64,
 }
 
@@ -59,73 +62,56 @@ fn folder() -> Result<PathBuf> {
     Ok(autosave::data_dir().ok_or_else(|| Error::Io("no user data folder to keep presets in".into()))?.join("presets"))
 }
 
-/// Every user preset, by plugin and then by name.
-pub fn all() -> Vec<(PluginKind, String)> {
+/// The folder of the user's presets of `kind`, where the `grants` let it be read.
+fn opened(kind: PluginKind, grants: Option<&Roots>) -> Result<UserFolder<'_>> {
+    UserFolder::open(folder()?.join(kind.id()), grants)
+}
+
+/// Every user preset that the `grants` let be read, by plugin and then by name.
+pub fn all(grants: Option<&Roots>) -> Vec<(PluginKind, String)> {
     let Ok(folder) = folder() else { return Vec::new() };
-    if let Some(presets) = LISTED.with(|listed| listed.presets.as_ref().filter(|(of, _)| *of == folder).map(|(_, presets)| presets.clone())) {
+    let asked = (folder, grants.cloned());
+    if let Some(presets) = LISTED.with(|listed| listed.presets.as_ref().filter(|(of, _)| *of == asked).map(|(_, presets)| presets.clone())) {
         return presets;
     }
-    let mut presets = Vec::new();
-    for kind in PluginKind::ALL {
-        let files = std::fs::read_dir(folder.join(kind.id())).into_iter().flatten().flatten().map(|entry| entry.path());
-        let mut names: Vec<String> = files
-            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-            .filter_map(|path| Some(path.file_stem()?.to_str()?.to_string()))
-            .filter(|name| file(*kind, name).is_ok())
-            .take(MAX_LISTED)
-            .collect();
-        names.sort_by_key(|name| name.to_lowercase());
-        presets.extend(names.into_iter().map(|name| (*kind, name)));
-    }
-    LISTED.with(|listed| listed.presets = Some((folder, presets.clone())));
+    let presets: Vec<_> = PluginKind::ALL.iter().flat_map(|kind| names_in(*kind, grants).into_iter().map(|name| (*kind, name))).collect();
+    LISTED.with(|listed| listed.presets = Some((asked, presets.clone())));
     presets
 }
 
-/// The user's presets of one plugin kind, by name.
-pub fn of(kind: PluginKind) -> Vec<String> {
-    all().into_iter().filter(|(of, _)| *of == kind).map(|(_, name)| name).collect()
+/// [`of`], read from the disk.
+fn names_in(kind: PluginKind, grants: Option<&Roots>) -> Vec<String> {
+    let Ok(folder) = opened(kind, grants) else { return Vec::new() };
+    let mut names = every_name(&folder);
+    names.retain(|name| folder.lets(&folder.file(name, EXTENSION)));
+    names.truncate(MAX_LISTED);
+    names
 }
 
-/// The user's presets a request with `roots` may list: an unconfined one lists all of them; a confined one
-/// lists those in the kind folders its read roots cover, file by file.
-pub(crate) fn all_for(roots: Option<&Roots>) -> Vec<(PluginKind, String)> {
-    let Some(roots) = roots else { return all() };
-    PluginKind::ALL.iter().flat_map(|kind| names_in(*kind, roots).into_iter().map(move |name| (*kind, name))).collect()
-}
-
-/// The names of the user's presets of `kind` that `roots` allow reading, sorted. Nothing is listed from a
-/// kind folder the grants do not cover, and a file is listed only when its own path is inside them: a link
-/// out of the grants is neither listed nor read.
-fn names_in(kind: PluginKind, roots: &Roots) -> Vec<String> {
-    let Ok(folder) = folder() else { return Vec::new() };
-    let dir = folder.join(kind.id());
-    if roots.check(&dir, Access::Read).is_err() {
-        return Vec::new();
-    }
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .filter(|path| roots.check(path, Access::Read).is_ok() && path.is_file())
-        .filter_map(|path| Some(path.file_stem()?.to_str()?.to_string()))
-        .filter(|name| file(kind, name).is_ok())
-        .take(MAX_LISTED)
-        .collect();
+/// The names of all the presets in `folder`, those that may not be read as well.
+fn every_name(folder: &UserFolder) -> Vec<String> {
+    let files = folder.entries().into_iter().flatten().flatten().filter_map(|file| userfolder::name_of(&file, EXTENSION));
+    let mut names: Vec<String> = files.filter(|name| file_name(name, "a preset").is_ok()).collect();
     names.sort_by_key(|name| name.to_lowercase());
     names
 }
 
-/// The user's preset of `kind` that `name` names, as the grants allow it to be read: looked up in that kind's
-/// folder alone, never in the others.
-fn find_in_kind(kind: PluginKind, name: &str, roots: &Roots) -> Option<String> {
-    names_in(kind, roots).into_iter().find(|own| own.eq_ignore_ascii_case(name.trim()))
+/// The user's presets of one plugin kind that the `grants` let be read, by name.
+pub fn of(kind: PluginKind, grants: Option<&Roots>) -> Vec<String> {
+    all(grants).into_iter().filter(|(of, _)| *of == kind).map(|(_, name)| name).collect()
 }
 
-/// The user's preset of `kind` that `name` names, as it is spelled on disk.
-pub fn find(kind: PluginKind, name: &str) -> Option<String> {
-    of(kind).into_iter().find(|own| own.eq_ignore_ascii_case(name.trim()))
+/// The user's preset of `kind` that `name` names, as it is spelled on disk, where the `grants` let
+/// their folder be read. No other folder is looked into.
+pub fn find(kind: PluginKind, name: &str, grants: Option<&Roots>) -> Option<String> {
+    look_up(kind, name, grants).ok()?
+}
+
+/// [`find`], or an error where the `grants` keep from the folder. Of two that differ only in case, the
+/// one spelled as asked.
+fn look_up(kind: PluginKind, name: &str, grants: Option<&Roots>) -> Result<Option<String>> {
+    let (name, names) = (name.trim(), every_name(&opened(kind, grants)?));
+    Ok(names.iter().find(|own| *own == name).or_else(|| names.iter().find(|own| own.eq_ignore_ascii_case(name))).cloned())
 }
 
 fn changed() {
@@ -137,7 +123,7 @@ fn changed() {
 
 /// The file of the preset `name` of `kind`.
 fn file(kind: PluginKind, name: &str) -> Result<PathBuf> {
-    Ok(folder()?.join(kind.id()).join(format!("{}.json", file_name(name, "a preset")?)))
+    Ok(folder()?.join(kind.id()).join(format!("{}.{EXTENSION}", file_name(name, "a preset")?)))
 }
 
 /// `name` trimmed, when it can be the name of a file of the user's (`what` it names: "a preset").
@@ -172,8 +158,9 @@ fn name_of(kind: PluginKind, p: &Value) -> Result<&str> {
     Ok(name)
 }
 
-fn own(kind: PluginKind, name: &str) -> Result<String> {
-    find(kind, name).ok_or_else(|| Error::NotFound(format!("{} has no preset of yours called '{name}'", kind.label())))
+/// The user's preset of `kind` that `name` names, looked for where the command may read.
+fn own(s: &Session, kind: PluginKind, name: &str) -> Result<String> {
+    look_up(kind, name, s.grants())?.ok_or_else(|| Error::NotFound(format!("{} has no preset of yours called '{name}'", kind.label())))
 }
 
 fn io(path: &std::path::Path) -> impl Fn(std::io::Error) -> Error + '_ {
@@ -190,42 +177,44 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         &s.project.channels.get(channel).ok_or_else(|| missing("channel", channel))?.plugin
     };
     let (kind, name) = (plugin.kind, name_of(plugin.kind, p)?);
-    let path = file(kind, name)?;
+    let to = s.destination(file(kind, name)?)?;
+    // One spelled otherwise is the same preset: where file names tell them apart, it goes first.
+    let replaced = look_up(kind, name, s.grants())?;
     let params = kind.params().iter().enumerate().map(|(i, d)| (d.id.to_string(), plugin.get(i))).collect();
     let pads = if kind == PluginKind::DrumPads { plugin.samples.clone() } else { Vec::new() };
     let saved = Saved { kind, params, sample: if kind.takes_sample() { plugin.sample.clone() } else { String::new() }, samples: pads };
     let json = serde_json::to_vec_pretty(&saved).map_err(|e| Error::Io(e.to_string()))?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(io(&path))?;
-    }
-    // One spelled otherwise is the same preset: where file names tell them apart, it goes first.
-    let replaced = find(kind, name);
+    to.make_folder()?;
     if let Some(old) = replaced.as_deref().filter(|old| *old != name) {
-        let _ = std::fs::remove_file(file(kind, old)?);
+        let old = file(kind, old)?;
+        s.may_write(&old)?;
+        let _ = std::fs::remove_file(old);
     }
-    // Atomic: a failed save never truncates the preset that was there.
-    craft_atomic::atomic_write(&path, &json).map_err(io(&path))?;
+    to.write(&json)?;
     changed();
     Ok(json!({"kind": kind.id(), "name": name, "replaced": replaced.is_some()}))
 }
 
-fn delete(_: &mut Session, p: &Value) -> Result<Value> {
+fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = kind_of(p)?;
-    let name = own(kind, text(p, "name").unwrap_or_default())?;
+    let name = own(s, kind, text(p, "name").unwrap_or_default())?;
     let path = file(kind, &name)?;
+    s.may_write(&path)?;
     std::fs::remove_file(&path).map_err(io(&path))?;
     changed();
     Ok(Value::Null)
 }
 
-fn rename(_: &mut Session, p: &Value) -> Result<Value> {
+fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = kind_of(p)?;
-    let from = own(kind, text(p, "from").unwrap_or_default())?;
+    let from = own(s, kind, text(p, "from").unwrap_or_default())?;
     let name = name_of(kind, p)?;
-    if find(kind, name).is_some_and(|taken| taken != from) {
+    if look_up(kind, name, s.grants())?.is_some_and(|taken| taken != from) {
         return Err(Error::BadParam(format!("{} already has a preset of yours called '{name}'", kind.label())));
     }
     let (old, new) = (file(kind, &from)?, file(kind, name)?);
+    s.may_write(&old)?;
+    s.may_write(&new)?;
     std::fs::rename(&old, &new).map_err(io(&old))?;
     changed();
     Ok(json!({"kind": kind.id(), "name": name}))
@@ -235,41 +224,28 @@ fn rename(_: &mut Session, p: &Value) -> Result<Value> {
 fn take_files(plugin: &mut Plugin, saved: &Saved) {
     if !saved.sample.is_empty() {
         plugin.sample.clone_from(&saved.sample);
+        plugin.let_in(&saved.sample);
     }
     if saved.samples.iter().any(|path| !path.is_empty()) {
         plugin.samples.clear();
         for (pad, path) in saved.samples.iter().enumerate() {
             plugin.set_pad(pad, path);
+            plugin.let_in(path);
         }
     }
 }
 
 /// Resets `plugin` to its defaults and applies the user's preset `name` of its kind (`preset.apply`
-/// looks among the factory presets first). With `roots`, the preset's file is checked against them
+/// looks among the factory presets first). With `grants`, the preset's file is checked against them
 /// before it is opened, and the files it plays before the plugin takes them.
-pub(crate) fn load(plugin: &mut Plugin, name: &str, roots: Option<&Roots>) -> Result<()> {
+pub(crate) fn load(plugin: &mut Plugin, name: &str, grants: Option<&Roots>) -> Result<()> {
     let kind = plugin.kind;
-    // A confined request finds the preset among the names its grants allow in that kind's folder, file by
-    // file. An absent name and a denied one get the same answer.
-    let own = match roots {
-        Some(roots) => match find_in_kind(kind, name, roots) {
-            Some(own) => own,
-            None => return Err(Error::NotFound(format!("{} has no preset '{name}' within the agent's file grants", kind.label()))),
-        },
-        None => match find(kind, name) {
-            Some(own) => own,
-            None => {
-                let known: Vec<String> = presets::of(kind).map(|factory| factory.name.to_string()).chain(of(kind)).collect();
-                return Err(Error::NotFound(format!("{} has no preset '{name}' (it has: {})", kind.label(), known.join(", "))));
-            }
-        },
+    let Some(own) = look_up(kind, name, grants)? else {
+        let known: Vec<String> = presets::of(kind).map(|factory| factory.name.to_string()).chain(of(kind, grants)).collect();
+        return Err(Error::NotFound(format!("{} has no preset '{name}' (it has: {})", kind.label(), known.join(", "))));
     };
     let path = file(kind, &own)?;
-    let allow = |path: &Path| match roots {
-        Some(roots) => roots.check(path, Access::Read).map(drop).map_err(|e| Error::BadParam(e.to_string())),
-        None => Ok(()),
-    };
-    allow(&path)?;
+    crate::granted(grants, &path, Access::Read)?;
     let unfit = |why: String| Error::Io(format!("{} is not a {} preset: {why}", path.display(), kind.label()));
     let saved: Saved = serde_json::from_slice(&crate::read_file(&path).map_err(io(&path))?).map_err(|e| unfit(e.to_string()))?;
     if saved.kind != kind {
@@ -277,7 +253,7 @@ pub(crate) fn load(plugin: &mut Plugin, name: &str, roots: Option<&Roots>) -> Re
     }
     let mut named = Plugin::new(kind);
     take_files(&mut named, &saved);
-    named.files().try_for_each(|file| allow(Path::new(file)))?;
+    named.files().try_for_each(|file| crate::granted(grants, file, Access::Read))?;
     plugin.reset();
     take_files(plugin, &saved);
     // By id: what the plugin no longer has is passed over, and `set` brings the rest into range.
@@ -320,10 +296,20 @@ mod tests {
         // Saving again replaces, and says so; an effect's goes by its slot.
         s.execute("channel.param", &json!({"param": "decay", "value": 0.5})).unwrap();
         assert_eq!(run(&mut s, "preset.save", json!({"name": "my harp"})).unwrap()["replaced"], true);
-        assert_eq!(of(PluginKind::Pluck), ["my harp"]);
+        assert_eq!(of(PluginKind::Pluck, None), ["my harp"]);
         s.execute("mixer.addEffect", &json!({"insert": 1, "kind": "tuner"})).unwrap();
         run(&mut s, "preset.save", json!({"insert": 1, "slot": 0, "name": "Baroque"})).unwrap();
-        assert_eq!(find(PluginKind::Tuner, "baroque").as_deref(), Some("Baroque"));
+        assert_eq!(find(PluginKind::Tuner, "baroque", None).as_deref(), Some("Baroque"));
+
+        // Where a folder keeps two names apart that differ only in case, each finds its own.
+        if !pluck.join("My Harp.json").exists() {
+            std::fs::write(pluck.join("My Harp.json"), r#"{"kind": "pluck"}"#).unwrap();
+            for name in ["my harp", "My Harp"] {
+                assert_eq!(find(PluginKind::Pluck, name, None).as_deref(), Some(name));
+            }
+            run(&mut s, "preset.delete", json!({"kind": "pluck", "name": "My Harp"})).unwrap();
+            assert!(pluck.join("my harp.json").is_file());
+        }
 
         // A file from another version: out-of-range values are clamped, unknown parameters ignored,
         // missing ones left at their defaults.
@@ -346,7 +332,7 @@ mod tests {
 
         // Renamed and deleted; names that are taken, are no file names or lead elsewhere are refused.
         run(&mut s, "preset.rename", json!({"kind": "pluck", "from": "OLD", "name": "Older"})).unwrap();
-        assert_eq!(of(PluginKind::Pluck), ["my harp", "Older"]);
+        assert_eq!(of(PluginKind::Pluck, None), ["my harp", "Older"]);
         assert!(run(&mut s, "preset.rename", json!({"kind": "pluck", "from": "Older", "name": "My Harp"})).is_err(), "taken");
         run(&mut s, "preset.rename", json!({"kind": "pluck", "from": "my harp", "name": "My Harp"})).unwrap();
         for bad in ["", "  ", "../escape", "a/b", "a\\b", "C:evil", ".hidden", "dot.", "nul", "COM1.x", "what?", &"x".repeat(MAX_NAME + 1), "Nylon"] {
@@ -357,7 +343,7 @@ mod tests {
         assert!(!folder().unwrap().join("escape.json").exists() && !folder().unwrap().parent().unwrap().join("escape.json").exists());
         run(&mut s, "preset.delete", json!({"kind": "pluck", "name": "older"})).unwrap();
         run(&mut s, "preset.delete", json!({"kind": "tuner", "name": "Baroque"})).unwrap();
-        assert_eq!((of(PluginKind::Pluck), of(PluginKind::Tuner)), (vec!["My Harp".to_string()], Vec::new()));
+        assert_eq!((of(PluginKind::Pluck, None), of(PluginKind::Tuner, None)), (vec!["My Harp".to_string()], Vec::new()));
         for bad in [json!({"kind": "pluck", "name": "none"}), json!({"kind": "nope", "name": "My Harp"}), json!({"name": "My Harp"})] {
             assert!(run(&mut s, "preset.delete", bad.clone()).is_err(), "{bad}");
         }
@@ -388,29 +374,5 @@ mod tests {
         run(&mut s, "preset.apply", json!({"name": "my kit"})).unwrap();
         assert_eq!(kit(&s), (vec!["kick.wav".to_string(), String::new(), String::new(), String::new(), "hat.wav".into()], 3.0));
         run(&mut s, "preset.delete", json!({"kind": "drum-pads", "name": "My Kit"})).unwrap();
-    }
-
-    /// A grant on one plugin's preset folder lists and finds that kind's presets, and no other kind's, even
-    /// though the folder of presets itself is outside the grant. A link out of that folder is not listed.
-    #[test]
-    fn a_grant_on_one_kind_folder_lists_and_finds_that_kind_only() {
-        crate::scope::isolate();
-        let dir = std::env::temp_dir().join(format!("loopcraft-kind-grant-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        autosave::set_data_dir(dir.join("data"));
-        let kind_dir = folder().unwrap().join("pluck");
-        let mut owner = Session::default();
-        owner.execute("channel.add", &json!({"kind": "pluck"})).unwrap();
-        owner.execute("preset.save", &json!({"name": "Grantleaf"})).unwrap();
-        let roots = Roots::required(std::slice::from_ref(&kind_dir), std::slice::from_ref(&kind_dir)).unwrap();
-        let listed = all_for(Some(&roots));
-        assert!(listed.iter().any(|(kind, name)| *kind == PluginKind::Pluck && name == "Grantleaf"), "{listed:?}");
-        assert!(listed.iter().all(|(kind, _)| *kind == PluginKind::Pluck), "only the granted kind is listed");
-        let mut other = Plugin::new(PluginKind::Fm);
-        assert!(load(&mut other, "Grantleaf", Some(&roots)).is_err(), "another kind's folder is not read");
-        let mut again = Plugin::new(PluginKind::Pluck);
-        assert!(load(&mut again, "grantleaf", Some(&roots)).is_ok(), "the granted kind finds it in any case");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

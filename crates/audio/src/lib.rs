@@ -680,8 +680,6 @@ pub struct Renderer {
     jumped: u128,
     /// A jump waiting for its line ([`Project::jumps`]): where it is made, and where it goes.
     jump: Option<(f64, f64)>,
-    /// How many seeks moved the song position ([`Renderer::seek_count`]): playback itself does not count.
-    seeks: u64,
     /// A record marker was passed since the interface last asked ([`Renderer::take_record`]).
     record: bool,
     voices: Vec<Voice>,
@@ -945,7 +943,6 @@ struct LiveKey {
 }
 
 impl Renderer {
-    /// A renderer of `project` at `sample_rate`, playing from the start with the samples of `bank`.
     pub fn new(project: Arc<Project>, bank: Arc<SampleBank>, sample_rate: f32) -> Self {
         // Build the wavetables here, on the caller's thread, rather than on the first note in the audio callback.
         let _ = wavetable::level(0, 0.0);
@@ -973,7 +970,6 @@ impl Renderer {
             cues: None,
             jumped: 0,
             jump: None,
-            seeks: 0,
             record: false,
             voices: Vec::with_capacity(MAX_VOICES),
             next_voice: 1,
@@ -1197,21 +1193,7 @@ impl Renderer {
         self.pos
     }
 
-    /// How many seeks have moved the song position. Playback advances the position on its own, so a command that
-    /// asks what it moved reads this count, not the position.
-    pub fn seek_count(&self) -> u64 {
-        self.seeks
-    }
-
-    /// The jump queued for its line and not yet made, as (the line, where it goes): a new jump queued while one waits
-    /// replaces it.
-    pub fn jump_target(&self) -> Option<(f64, f64)> {
-        self.jump
-    }
-
-    /// Moves the song position to `tick` (clamped to zero), releasing the notes that sound and counting the seek.
     pub fn seek(&mut self, tick: f64) {
-        self.seeks += 1;
         self.move_playhead(self.pos, tick.max(0.0), false);
         self.seeked = true;
         self.jump = None;
@@ -1241,11 +1223,6 @@ impl Renderer {
     /// Whether a record marker was passed since the last call: recording is to start.
     pub fn take_record(&mut self) -> bool {
         std::mem::take(&mut self.record)
-    }
-
-    /// Whether a record marker was passed and no caller has taken it yet (see [`Renderer::take_record`]).
-    pub fn record_pending(&self) -> bool {
-        self.record
     }
 
     pub fn play(&mut self) {

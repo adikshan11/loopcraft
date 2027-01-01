@@ -2,8 +2,7 @@
 //! demand, the files they marked as favourites, and audio and MIDI files auditioned straight to the
 //! output (never through the mix).
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use loopcraft_project::PluginKind;
@@ -141,8 +140,9 @@ fn keep(list: &mut Vec<String>, path: &str, on: bool) {
     }
 }
 
-fn add_folder(_: &mut Session, p: &Value) -> Result<Value> {
+fn add_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
+    s.may_read(path)?;
     if !Path::new(path).is_dir() {
         return Err(Error::NotFound(format!("folder {path}")));
     }
@@ -166,7 +166,7 @@ fn automation_row(item: &str) -> bool {
 
 const AUTOMATION_ROW: &str = "browser.automation";
 
-fn favorite(_: &mut Session, p: &Value) -> Result<Value> {
+fn favorite(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(item) = text(p, "item").filter(|item| !item.is_empty()) {
         if automation_row(item) {
             return Err(Error::BadParam(format!("{item} is an automation clip: star it with automation.favorite, which keeps the star in the project")));
@@ -178,6 +178,9 @@ fn favorite(_: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
     let marked = favorites().iter().any(|f| f == path);
     let on = flag(p, "on")?.unwrap_or(!marked);
+    if on {
+        s.may_read(path)?;
+    }
     // A favourite that has since gone missing can still be taken off the list.
     if on && !Path::new(path).is_file() {
         return Err(Error::NotFound(format!("file {path}")));
@@ -212,6 +215,7 @@ fn tag(_: &mut Session, p: &Value) -> Result<Value> {
 fn find(s: &mut Session, p: &Value) -> Result<Value> {
     s.view.browser = true;
     s.view.tools.find = Some(text(p, "query").unwrap_or("").to_string());
+    s.find_grants = s.grants().cloned();
     Ok(Value::Null)
 }
 
@@ -242,14 +246,11 @@ pub fn kind_of(path: &Path) -> &'static str {
 }
 
 /// One entry of a folder: whether it is a folder itself, its name, full path and kind. Hidden
-/// entries and files LoopCraft can do nothing with stay out of the way.
-fn usable(entry: &std::fs::DirEntry, read_roots: Option<&craft_mcp::roots::Roots>) -> Option<(bool, String, String, &'static str)> {
+/// entries, those the command may not read and files LoopCraft can do nothing with stay out of the way.
+fn usable(s: &Session, entry: &std::fs::DirEntry) -> Option<(bool, String, String, &'static str)> {
     let name = entry.file_name().to_string_lossy().into_owned();
     let full = entry.path();
-    // An entry outside the read grants is skipped before it is probed: a link out of them is not followed.
-    if read_roots.is_some_and(|roots| roots.check(&full, craft_mcp::roots::Access::Read).is_err()) {
-        return None;
-    }
+    s.may_read(&full).ok()?;
     let dir = full.is_dir();
     let kind = if dir { "folder" } else { kind_of(&full) };
     (!name.starts_with('.') && kind != "other").then(|| (dir, name, full.to_string_lossy().into_owned(), kind))
@@ -259,60 +260,23 @@ fn describe((_, name, path, kind): (bool, String, String, &'static str)) -> Valu
     json!({"name": name, "path": path, "kind": kind})
 }
 
-/// Lists the entries of a folder that LoopCraft can use, folders first. A confined session lists only the
-/// entries its read roots allow, and probes none outside them.
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
-    let read_roots = s.read_roots.clone();
-    let mut entries: Vec<_> =
-        std::fs::read_dir(path).map_err(|e| Error::Io(format!("{path}: {e}")))?.flatten().filter_map(|e| usable(&e, read_roots.as_ref())).collect();
+    s.may_read(path)?;
+    let mut entries: Vec<_> = std::fs::read_dir(path).map_err(|e| Error::Io(format!("{path}: {e}")))?.flatten().filter_map(|e| usable(s, &e)).collect();
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
     let truncated = entries.len() > MAX_ENTRIES;
     entries.truncate(MAX_ENTRIES);
     Ok(json!({"entries": entries.into_iter().map(describe).collect::<Vec<_>>(), "truncated": truncated}))
 }
 
-/// Up to `limit` files under the added folders whose name contains `query` (lower case), nearest
-/// the top first, and whether the walk stopped before it had seen everything. When `read_roots` is
-/// supplied, folders and entries outside those roots are skipped without being listed.
-fn find_files(query: &str, limit: usize, read_roots: Option<&craft_mcp::roots::Roots>) -> (Vec<Value>, bool) {
-    let allowed = |path: &Path| read_roots.is_none_or(|roots| roots.check(path, craft_mcp::roots::Access::Read).is_ok());
-    // Min-heap ordered by (depth, order) so nearest-first order holds even when a library folder
-    // contributes nested read roots at different depths.
-    let mut queue: BinaryHeap<Reverse<(usize, usize, PathBuf)>> = BinaryHeap::new();
-    let mut next_order = 0usize;
-    let mut push = |queue: &mut BinaryHeap<Reverse<(usize, usize, PathBuf)>>, depth: usize, dir: PathBuf| {
-        queue.push(Reverse((depth, next_order, dir)));
-        next_order += 1;
-    };
-    for dir in folders().into_iter().map(PathBuf::from) {
-        if allowed(&dir) {
-            push(&mut queue, 0, dir);
-        } else if let Some(roots) = read_roots
-            // A folder that cannot hold a root lexically is not resolved at all: an unrelated denied folder
-            // (a network path, say) costs no lookup. Only the folders that may hold one are resolved.
-            && std::env::current_dir().is_ok_and(|base| lexically_holds_root(&dir, &base, roots.read()))
-            // Compared in canonical form on both sides: the roots are canonical, and a folder given relative,
-            // or with another spelling of its path (a Windows extended-length prefix), still holds them.
-            // Nothing is listed here, only the folder's own path is resolved.
-            && let Ok(canon_dir) = std::fs::canonicalize(&dir)
-            && roots.read().iter().any(|root| root.starts_with(&canon_dir))
-        {
-            // When a configured library folder contains a read root, start from that root so
-            // permitted subfolders remain searchable without listing anything outside the roots.
-            for root in roots.read() {
-                if let Ok(rel) = root.strip_prefix(&canon_dir) {
-                    let depth = rel.components().count();
-                    if depth <= MAX_DEPTH {
-                        push(&mut queue, depth, root.clone());
-                    }
-                }
-            }
-        }
-    }
+/// Up to `limit` files under the added folders that may be read whose name contains `query` (lower case), nearest
+/// the top first, and whether the walk stopped before it had seen everything.
+fn find_files(s: &Session, query: &str, limit: usize) -> (Vec<Value>, bool) {
+    let mut queue: VecDeque<(PathBuf, usize)> = folders().into_iter().map(|f| (PathBuf::from(f), 0)).collect();
     let (mut found, mut budget, mut seen) = (Vec::new(), MAX_WALK, HashSet::new());
-    while let Some(Reverse((depth, _, dir))) = queue.pop() {
-        if !allowed(&dir) {
+    while let Some((dir, depth)) = queue.pop_front() {
+        if s.may_read(&dir).is_err() {
             continue;
         }
         // A folder added twice, inside another added one or reached again by a link is read once.
@@ -326,12 +290,8 @@ fn find_files(query: &str, limit: usize, read_roots: Option<&craft_mcp::roots::R
                 return (found, true);
             }
             budget -= 1;
-            let entry_path = entry.path();
-            if !allowed(&entry_path) {
-                continue;
-            }
-            match usable(&entry, read_roots) {
-                Some((true, ..)) if depth < MAX_DEPTH => push(&mut queue, depth + 1, entry_path),
+            match usable(s, &entry) {
+                Some((true, ..)) if depth < MAX_DEPTH => queue.push_back((entry.path(), depth + 1)),
                 Some(file) if !file.0 && file.1.to_lowercase().contains(query) => found.push(describe(file)),
                 _ => {}
             }
@@ -361,7 +321,7 @@ fn search(s: &mut Session, p: &Value) -> Result<Value> {
             )
             .chain(presets::FACTORY.iter().filter(|pr| hit(pr.name)).map(|pr| named(pr.name, "preset", "plugin", json!(pr.kind.id()))))
             .collect();
-    let (files, cut) = find_files(&query, limit.saturating_sub(matches.len()), s.read_roots.as_ref());
+    let (files, cut) = find_files(s, &query, limit.saturating_sub(matches.len()));
     let truncated = cut || matches.len() > limit;
     matches.extend(files);
     matches.truncate(limit);
@@ -370,9 +330,10 @@ fn search(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
+    s.may_read(path)?;
     s.with_renderer(|r| r.preview(None));
     if kind_of(Path::new(path)) == "midi" {
-        let (audio, info) = crate::midiio::preview(path)?;
+        let (audio, info) = crate::midiio::preview(s, path)?;
         s.with_renderer(|r| r.preview(Some(std::sync::Arc::new(audio))));
         return Ok(info);
     }
@@ -388,37 +349,6 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     let audio = std::sync::Arc::new(audio);
     s.with_renderer(|r| r.preview(Some(audio)));
     Ok(info)
-}
-
-/// Whether the folder `dir`, made absolute from `base` when it is relative, lexically holds one of the
-/// granted `roots` (or is one). No filesystem lookup: a folder that cannot hold a root is never resolved.
-fn lexically_holds_root(dir: &Path, base: &Path, roots: &[PathBuf]) -> bool {
-    let lexical = fold(&if dir.is_absolute() { dir.to_path_buf() } else { base.join(dir) });
-    roots.iter().any(|root| fold(root).starts_with(&lexical))
-}
-
-/// The path as the lexical check compares it: without a Windows extended-length prefix, and on Windows in lower
-/// case, as the file system does not tell case apart. The check only picks folders to resolve, so a folder that
-/// the comparison lets through is resolved and then compared exactly.
-fn fold(path: &Path) -> PathBuf {
-    let path = unverbatim(path);
-    if cfg!(windows) { PathBuf::from(path.to_string_lossy().to_lowercase()) } else { path }
-}
-
-/// The path without a Windows extended-length prefix (`\\?\` or `\\?\UNC\`), so that a canonical root and an
-/// ordinary spelling of the same folder compare equal. Other paths are returned as they are.
-fn unverbatim(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let text = path.to_string_lossy();
-        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{rest}"));
-        }
-        if let Some(rest) = text.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
-    }
-    path.to_path_buf()
 }
 
 #[cfg(test)]
@@ -587,31 +517,5 @@ mod tests {
         assert_eq!(clips(&mut s), ["browser.automation0"]);
         s.execute("automation.favorite", &json!({"automation": 0})).unwrap();
         assert!(clips(&mut s).is_empty());
-    }
-    /// A relative library folder is made absolute from the working directory before the lexical check, so a
-    /// relative spelling of a folder that holds a granted root is not skipped as if it held none.
-    #[test]
-    fn a_relative_library_folder_is_compared_from_its_base() {
-        let base = Path::new("/work/project");
-        let roots = [PathBuf::from("/work/project/libs/sample/kit")];
-        assert!(lexically_holds_root(Path::new("libs/sample"), base, &roots), "relative, holds the root");
-        assert!(lexically_holds_root(Path::new("/work/project/libs"), base, &roots), "absolute, holds the root");
-        assert!(!lexically_holds_root(Path::new("elsewhere"), base, &roots), "relative, holds none");
-        assert!(!lexically_holds_root(Path::new("/work/project/libs/other"), base, &roots), "absolute, holds none");
-    }
-
-    /// A Windows extended-length prefix on the root or on the folder is ignored in the lexical check, so a folder
-    /// spelled ordinarily holds a canonical root and the other way round.
-    #[cfg(windows)]
-    #[test]
-    fn a_verbatim_prefix_is_ignored_in_the_lexical_check() {
-        let base = Path::new(r"C:\work");
-        let roots = [PathBuf::from(r"\\?\C:\work\libs\kit")];
-        assert!(lexically_holds_root(Path::new(r"C:\work\libs"), base, &roots), "ordinary folder, verbatim root");
-        let roots = [PathBuf::from(r"C:\work\libs\kit")];
-        assert!(lexically_holds_root(Path::new(r"\\?\C:\work\libs"), base, &roots), "verbatim folder, ordinary root");
-        assert!(!lexically_holds_root(Path::new(r"\\?\C:\work\other"), base, &roots), "verbatim, holds none");
-        let roots = [PathBuf::from(r"C:\Work\Libs\Kit")];
-        assert!(lexically_holds_root(Path::new(r"c:\work\libs"), base, &roots), "another case holds the root");
     }
 }

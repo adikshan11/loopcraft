@@ -196,9 +196,8 @@ impl Loader for Stand {
     }
 }
 
-/// A stand-in plugin entry whose file is absolute, so the loader guard accepts it.
 fn entry(id: &str, uid: u64) -> Entry {
-    Entry { path: std::env::temp_dir().join("stand.clap").to_string_lossy().into_owned(), id: id.into(), name: id.into(), uid, ..Entry::default() }
+    Entry { path: "stand.clap".into(), id: id.into(), name: id.into(), uid, ..Entry::default() }
 }
 
 /// A project at 120 BPM whose one channel is the stand-in instrument, centred, at full level.
@@ -1425,7 +1424,6 @@ fn an_installed_effect_switched_off_under_a_curve_is_not_left_holding_its_values
     assert_eq!(turned(132), Vec::<Vec<hosted::Change>>::new());
 }
 
-/// A curve staged for a plugin that is not loaded yet is not applied to the plugin it replaces under the same uid.
 #[test]
 fn a_curve_meant_for_a_plugin_not_loaded_yet_never_reaches_the_one_it_replaces_under_its_uid() {
     use loopcraft_project::{AutoPoint, AutomationClip, Clip};
@@ -1456,7 +1454,7 @@ fn a_curve_meant_for_a_plugin_not_loaded_yet_never_reaches_the_one_it_replaces_u
 
     // Another plugin under the same uid: until its copy is loaded, the old one plays on, and
     // neither its parameters nor the curve meant for the new one are taken for the new one's.
-    let (old, new) = (entry("knobs", 133), Entry { path: std::env::temp_dir().join("other.clap").to_string_lossy().into_owned(), ..entry("knobs", 133) });
+    let (old, new) = (entry("knobs", 133), Entry { path: "other.clap".into(), ..entry("knobs", 133) });
     p.channels[0].plugin = Plugin::of_hosted(new.clone(), true);
     r.set_project(Arc::new(p.clone()));
     let hosts = r.hosts();
@@ -1473,14 +1471,13 @@ fn a_curve_meant_for_a_plugin_not_loaded_yet_never_reaches_the_one_it_replaces_u
     assert_eq!(turned(133), vec![vec![hosted::Change { id: 4, at: 0, value: 0.5 }]]);
 }
 
-/// A copy of the plugin a uid named before does not store its state under the entry of the plugin that now holds the uid.
 #[test]
 fn the_copy_of_the_plugin_a_uid_named_before_does_not_store_its_state_in_the_new_ones_entry() {
     let mut p = project();
     p.channels[0].plugin = Plugin::of_hosted(entry("held", 134), true);
     let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 8000.0);
     // Another plugin under the same uid, with its own state: the old copy plays on until it loads.
-    let mut new = Entry { path: std::env::temp_dir().join("other.clap").to_string_lossy().into_owned(), ..entry("held", 134) };
+    let mut new = Entry { path: "other.clap".into(), ..entry("held", 134) };
     assert!(new.set_state(&[9]));
     p.channels[0].plugin = Plugin::of_hosted(new.clone(), true);
     r.set_project(Arc::new(p.clone()));

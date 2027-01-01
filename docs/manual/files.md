@@ -29,7 +29,10 @@ from File settings. With unsaved changes each of them asks first: **Save** (and 
 unless the save was cancelled or failed), **Don't save** or **Cancel**. A save that warns (an installed
 plugin whose current settings it could not keep) stops there instead: the project stays open, saved,
 with the warning in the hint bar, and choosing the command again goes ahead. This is so whether
-Save writes in place or first asks where.
+Save writes in place or first asks where. A take still being recorded ends before the question and
+counts as a change, also a note whose key is still down. Edits in the
+[audio editor](audio-editor.md) that are not applied yet count as one too: **Save** applies them, and
+nothing is written for them before that.
 
 **Options ▸ General settings ▸ Reopen last project** starts LoopCraft on the project you last
 opened or saved instead of a new one (off unless you switch it on; a project given on the command
@@ -53,9 +56,22 @@ goes into the user data folder instead, so save early.
   made are ever removed: other files in the folder are left alone.
 - **Recovery copy.** While a project has unsaved changes, a copy is written to the user data folder
   every fifteen seconds (the interval is in the same window). A save, a clean exit or a new project
-  removes it. If it is still there at the next start, LoopCraft offers to recover it. Closing that
-  question with Escape keeps the copy, and the next start asks again; only **Discard** deletes it.
-  Each open window keeps a copy of its own. When several are left, each start offers the newest.
+  removes it. On macOS, ⌘Q, **Quit** in the Dock and logging out don't ask about unsaved work, so
+  they leave the copy there. If it is still there at the next start, LoopCraft offers to recover it. Closing that
+  question with Escape keeps the copy, and the next start asks again; **Recover** puts a new copy in its
+  place, and **Discard** deletes it.
+  Each open window keeps a copy of its own, also when two of them recover the same work.
+  Opened with **File ▸ Open…**, a copy is an untitled project: save it under a name of its own.
+  The copy itself stays until the question about it is answered.
+  When several are left, each start offers the newest. A copy that a newer LoopCraft wrote may not be
+  offered, or may stay after **Recover**, so that nothing in it that this version doesn't know is lost.
+  An earlier LoopCraft doesn't offer the copies of this one, nor one of its own that this one has
+  offered: open this one to recover them. What you change in an installed plugin's
+  own editor is asked about and kept too, but the copy has it only once LoopCraft closes, or after the
+  next change to the project. A plugin whose editor was opened and that can't give its settings is asked
+  about once, and **Save** then says that they are not in the file. The copy kept when macOS quits
+  LoopCraft has the last settings the plugin gave. Edits in the audio editor that are not applied yet
+  are in the copy only once LoopCraft closes.
 
 ## Demo songs
 

@@ -90,7 +90,7 @@ pub const CORE: &[Command] = &[
     }),
     no_history(cmd("file.exit", "Exit", "File/Exit", "Alt+F4", "", |s, _| {
         // Closing the window is the frontend's: it takes the request on its next frame.
-        s.view.tools.exit = true;
+        (s.view.tools.exit, s.exit_grants) = (true, s.grants().cloned());
         Ok(json!({"exit": true}))
     })),
     cmd("help.welcome", "Welcome", "Help/Welcome", "", "open? (toggles when omitted)", |s, p| toggle(s, p, |v| &mut v.welcome)),
@@ -104,13 +104,15 @@ pub const CORE: &[Command] = &[
         "name? (First Light when omitted: see file.demos)",
         crate::songs::open,
     )),
-    no_history(cmd("edit.undo", "Undo", "Edit/Undo", "Ctrl+Z", "", |s, _| Ok(json!({"changed": s.step_history(true)})))),
+    no_history(cmd("edit.undo", "Undo", "Edit/Undo", "Ctrl+Z", "", |s, _| Ok(json!({"changed": s.step_history(true)?})))),
     no_history(cmd("edit.step", "Step through history", "", "", "steps (negative undoes, positive redoes)", |s, p| {
         let steps = need(p, "steps")? as i64;
-        let done = (0..steps.unsigned_abs().min(1000)).take_while(|_| s.step_history(steps < 0)).count();
+        let (back, most) = (steps < 0, steps.unsigned_abs().min(1000));
+        s.may_step(back, most as usize)?;
+        let done = (0..most).take_while(|_| matches!(s.step_history(back), Ok(true))).count();
         Ok(json!({"moved": done}))
     })),
-    no_history(cmd("edit.redo", "Redo", "Edit/Redo", "Ctrl+Shift+Z", "", |s, _| Ok(json!({"changed": s.step_history(false)})))),
+    no_history(cmd("edit.redo", "Redo", "Edit/Redo", "Ctrl+Shift+Z", "", |s, _| Ok(json!({"changed": s.step_history(false)?})))),
     cmd("transport.play", "Play", "", "", "", |s, _| transport(s, Some(true))),
     cmd("transport.stop", "Stop", "", "", "", |s, _| transport(s, Some(false))),
     cmd("transport.toggle", "Play / stop", "", "Space", "", |s, _| transport(s, None)),
@@ -531,7 +533,6 @@ pub(crate) fn insert_mut<'a>(s: &'a mut Session, p: &Value) -> Result<&'a mut In
 
 // ---- file ----
 
-/// `file.new`: replaces the open project with a new one built from the preferences. Refused with an error while a take is open or armed in a confined session.
 fn file_new(s: &mut Session, _: &Value) -> Result<Value> {
     s.replace_project(prefs::new_project(), None)?;
     Ok(Value::Null)
@@ -541,9 +542,14 @@ pub(crate) fn path_of(p: &Value) -> Result<&str> {
     text(p, "path").filter(|p| !p.is_empty()).ok_or_else(|| Error::BadParam("'path' is required".into()))
 }
 
-/// `file.open`: opens the project at `path`, or a zipped package as an untitled project. Refused with an error while a take is open or armed in a confined session, before the recent list changes.
 fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
+    s.may_read(path)?;
+    // A recovery copy goes once its work is recovered or discarded: it opens untitled.
+    let recovery = crate::autosave::is_recovery_file(std::path::Path::new(path));
+    if recovery {
+        s.may_answer_recovery()?;
+    }
     // A package opens as File ▸ Open zipped loop package does: untitled, so not a recent project.
     // A project saved under a `.zip` name is JSON: only a file that starts as a zip is a package.
     let mut magic = [0; 2];
@@ -553,16 +559,20 @@ fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
     if zipped {
         return crate::package::open_zip(s, p, crate::package::MAX_PACKAGE_BYTES);
     }
-    let bytes = crate::read_file(path).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    let bytes = s.read_file(path)?;
     let project = Project::from_json(&bytes).map_err(|e| Error::Io(format!("{path} is not a LoopCraft project: {e}")))?;
     // Saving over a newer file would lose what this version left out of it: it opens untitled, so
     // a save asks where to.
     let newer = project.version > loopcraft_project::VERSION || project.read_in_part.is_some();
-    let mut warnings = s.replace_project(project, (!newer).then(|| path.to_string()))?;
+    let mut warnings = if recovery { s.open_recovery_file(project)? } else { s.replace_project(project, (!newer).then(|| path.to_string()))? };
     if newer {
         warnings.push("it opens untitled, so that saving does not replace the newer file".into());
     }
-    prefs::remember(s, path);
+    if recovery {
+        warnings.push("it is a recovery copy and opens untitled: save it to a file of its own".into());
+    } else {
+        prefs::remember(s, path);
+    }
     Ok(json!({"warnings": warnings}))
 }
 
@@ -582,57 +592,15 @@ fn save_path(s: &Session, p: &Value) -> Result<String> {
     if std::path::Path::new(&path).extension().is_none() {
         path = format!("{path}.{PROJECT_EXTENSION}");
     }
+    s.destination(&path)?;
     Ok(path)
 }
 
-/// Saves the open project to its path. An overwrite keeps a copy of the project it replaces, when backups
-/// are kept at all: a confined session overwrites only when it may make that copy, that is when it may
-/// read the project it replaces and the backup folder is inside its write folders.
 fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
     let path = save_path(s, p)?;
-    let existed = std::path::Path::new(&path).is_file();
-    if existed && crate::workspace::keeps_backups() {
-        if let Some(roots) = &s.read_roots
-            && roots.check(std::path::Path::new(&path), craft_mcp::roots::Access::Read).is_err()
-        {
-            return Err(Error::BadParam(format!(
-                "cannot overwrite {path}: the project is outside the read folders, so its backup cannot be read; save under a new name instead"
-            )));
-        }
-        // A confined save reads the backup index to rotate it, and may create the folder: the folder must be
-        // readable under the read grants before anything probes or changes it, whether or not it exists yet.
-        if let Some(roots) = &s.read_roots
-            && let Some(backups) = crate::workspace::backup_folder()
-            && roots.check(&backups, craft_mcp::roots::Access::Read).is_err()
-        {
-            return Err(Error::BadParam(format!(
-                "cannot overwrite {path}: its backup folder {} is outside the read folders; set backup_folder with options.set to a folder inside both the read and the write folders, or save under a new name",
-                backups.display()
-            )));
-        }
-        if let Some(roots) = &s.write_roots
-            && let Some(backups) = crate::workspace::backup_folder()
-            && roots.check(&backups, craft_mcp::roots::Access::Write).is_err()
-        {
-            return Err(Error::BadParam(format!(
-                "cannot overwrite {path}: its backup folder {} is outside the write folders; set backup_folder with options.set to a folder inside both the read and the write folders, or save under a new name",
-                backups.display()
-            )));
-        }
-        // A confined save records its backup in the list: a list that is a link cannot be recorded, so the save is
-        // refused before the copy, rather than made without one. Checked after the grants above.
-        if (s.read_roots.is_some() || s.write_roots.is_some()) && crate::workspace::backup_list_is_link() {
-            return Err(Error::BadParam(format!(
-                "cannot overwrite {path}: the list of its backups is a link, which LoopCraft does not follow; replace the link with a folder, or save under a new name"
-            )));
-        }
-    }
-    // A confined save checks the backup grants only over a file it finds. A save that found none may not keep
-    // a backup if a file appears before its write: the write refuses that file (see `write_project_as`).
-    let confined = s.read_roots.is_some() || s.write_roots.is_some();
-    let backup = existed || !confined;
     let json = project_bytes(s)?;
-    let out = crate::workspace::write_project_as(&path, &json, backup).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    let backup = s.may_back_up(&path).map_err(|e| e.to_string());
+    let out = crate::workspace::write_project(&path, &json, backup).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     Ok(finish_save(s, path, out))
 }
 
@@ -674,12 +642,10 @@ fn file_import_sample(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---- transport ----
 
-/// Starts, stops or toggles transport playback.
 fn transport(s: &mut Session, play: Option<bool>) -> Result<Value> {
-    let will_play = play.unwrap_or_else(|| !s.with_renderer(|r| r.playing));
     let mode = s.play_mode();
     let playing = s.with_renderer(|r| {
-        if will_play {
+        if play.unwrap_or(!r.playing) {
             r.mode = mode;
             r.play();
         } else {
@@ -749,10 +715,11 @@ fn channel_add(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = plugin_kind(p, true)?;
     let mut plugin = Plugin::new(kind);
     if let Some(preset) = text(p, "preset") {
-        crate::presets::load(&mut plugin, preset, s.read_roots.as_ref())?;
+        crate::presets::load(&mut plugin, preset, s.grants())?;
     }
     if let Some(sample) = text(p, "sample") {
         plugin.sample = sample.to_string();
+        plugin.let_in(sample);
     }
     let name = text(p, "name").unwrap_or(kind.label()).chars().take(64).collect();
     let group = shown_group(s);
@@ -933,6 +900,7 @@ fn channel_sample(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(Error::BadParam(format!("channel '{}' does not play a sample", ch.name)));
     }
     // (Another file plays as it comes: what part of the last one played is not this one's.)
+    ch.plugin.let_in(&path);
     (ch.plugin.sample, ch.plugin.part) = (path, None);
     Ok(json!({"warnings": s.load_samples()}))
 }
@@ -1401,7 +1369,7 @@ fn mixer_add_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = plugin_kind(p, false)?;
     let mut plugin = Plugin::new(kind);
     if let Some(preset) = text(p, "preset") {
-        crate::presets::load(&mut plugin, preset, s.read_roots.as_ref())?;
+        crate::presets::load(&mut plugin, preset, s.grants())?;
     }
     let effects = &mut insert_mut(s, p)?.effects;
     if effects.len() >= MAX_EFFECTS {
@@ -1455,6 +1423,7 @@ fn mixer_effect(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let Some(path) = sample else { return Ok(Value::Null) };
     slot.plugin.sample = path.to_string();
+    slot.plugin.let_in(path);
     let given = [slot.plugin.clone()];
     Ok(json!({"warnings": s.load_impulses(&given)}))
 }
@@ -1469,23 +1438,14 @@ pub(crate) fn toggle(s: &mut Session, p: &Value, pick: fn(&mut View) -> &mut boo
 
 // ---- more file commands ----
 
-/// Starts a project from a template named by `template` (`basic` and `empty` by default): one of the
-/// built-in ones, a starter, or with `own`, one of the user's. A confined session starts only `basic` or `empty`.
 fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
     // What loading one of the user's had to say, as opening a project says it.
     let said = |warnings: Vec<String>| if warnings.is_empty() { Value::Null } else { json!({"warnings": warnings}) };
     let name = text(p, "template").unwrap_or("empty");
-    let own = flag(p, "own")? == Some(true);
-    // A confined session starts the two built-in projects and the built-in starters that do not record. The
-    // user's templates are read from a folder its grants do not cover, so it never looks for one by name.
-    let confined = s.read_roots.is_some();
-    if confined && (own || !(matches!(name, "basic" | "empty") || templates::starts_confined(name))) {
-        return Err(Error::BadParam("a confined session starts only the built-in 'basic' or 'empty' project, or a starter that does not record".into()));
-    }
     // A template of the user's, as File ▸ New from template lists them: whatever its name, never a built-in one.
-    if own {
-        let yours = crate::bounce::templates();
-        let project = crate::bounce::own_template(name).ok_or_else(|| {
+    if flag(p, "own")? == Some(true) {
+        let project = crate::bounce::own_template(name, s.grants())?.ok_or_else(|| {
+            let yours = crate::bounce::templates(s.grants());
             Error::NotFound(format!("template of yours '{name}' (yours are: {})", if yours.is_empty() { "none".into() } else { yours.join(", ") }))
         })?;
         return Ok(said(s.replace_project(project, None)?));
@@ -1493,14 +1453,17 @@ fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
     let project = match name {
         "basic" => prefs::new_project(),
         "empty" => Project { channels: Vec::new(), ..prefs::new_project() },
-        // One of the user's own wins over a starter of the same name.
-        other => match (if confined { None } else { crate::bounce::template(other) }, templates::find(other)) {
-            (Some(own), _) => own,
-            (None, Some(starter)) => {
+        // One of the user's own wins over a starter of the same name, where it may be read.
+        other => match (crate::bounce::template(other, s.grants()), templates::find(other)) {
+            (Ok(Some(own)), _) => own,
+            (_, Some(starter)) => {
                 templates::start(s, starter)?;
                 return Ok(Value::Null);
             }
-            (None, None) => return Err(Error::NotFound(format!("template '{other}' (there are: {})", templates::names().join(", ")))),
+            (Err(refused), None) => return Err(refused),
+            (Ok(None), None) => {
+                return Err(Error::NotFound(format!("template '{other}' (there are: {})", templates::names(s.grants()).join(", "))));
+            }
         },
     };
     Ok(said(s.replace_project(project, None)?))
@@ -1509,6 +1472,7 @@ fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
 /// `song.loopproj` → `song_2.loopproj` → `song_3.loopproj`.
 fn file_save_new_version(s: &mut Session, _: &Value) -> Result<Value> {
     let path = s.path.clone().ok_or_else(|| Error::BadParam("save the project once before saving a new version".into()))?;
+    s.may_write(&path)?;
     let path = std::path::Path::new(&path);
     let stem = path.file_stem().and_then(|s| s.to_str()).ok_or_else(|| Error::BadParam("the project path needs a file name".into()))?;
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or(PROJECT_EXTENSION);
@@ -1520,10 +1484,14 @@ fn file_save_new_version(s: &mut Session, _: &Value) -> Result<Value> {
     let json = project_bytes(s)?;
     for n in (version..u32::MAX).map(|n| n + 1) {
         let next = path.with_file_name(format!("{base}_{n}.{ext}"));
-        match craft_atomic::write_new(&next, &json) {
-            Ok(()) => return Ok(finish_save(s, next.to_string_lossy().into_owned(), json!({"backup": null}))),
+        if !crate::recording::is_free(&next) {
+            continue;
+        }
+        let next = s.destination(next)?;
+        match next.write_new(&json) {
+            Ok(()) => return Ok(finish_save(s, next.path().to_string_lossy().into_owned(), json!({"backup": null}))),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(Error::Io(format!("{}: {e}", next.display()))),
+            Err(e) => return Err(next.failed(e)),
         }
     }
     Err(Error::BadParam("no version number is free".into()))

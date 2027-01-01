@@ -129,7 +129,6 @@ pub struct RecordOptions {
 }
 
 impl Default for RecordOptions {
-    /// The record options a new session starts with.
     fn default() -> Self {
         RecordOptions {
             precount: false,
@@ -153,14 +152,14 @@ impl Default for RecordOptions {
 /// The destination row and the MIDI input whose pitches sound independently there.
 type InputGroup = (u32, Option<(Arc<str>, u8)>);
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct HeldInput {
     keys: InputKeys,
     strikes: BTreeMap<u8, u64>,
 }
 
 /// What is being played and recorded right now. Not saved.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct Live {
     /// Record is armed.
     pub armed: bool,
@@ -186,7 +185,6 @@ pub struct Live {
 }
 
 /// One trip of a recording take through the pattern.
-#[derive(Clone)]
 struct Pass {
     /// Where it began.
     from: Tick,
@@ -207,13 +205,11 @@ struct Pass {
     key: Option<String>,
 }
 
-/// How many notes each channel has in a pattern, by channel id.
 fn note_counts(project: &Project, pattern: usize) -> BTreeMap<u32, usize> {
     project.patterns.get(pattern).into_iter().flat_map(|p| p.notes.iter().map(|(&id, notes)| (id, notes.len()))).collect()
 }
 
 /// Recording segments in song order. Each ends where the next begins.
-#[derive(Clone)]
 struct SongTake {
     targets: Vec<Target>,
 }
@@ -289,7 +285,6 @@ impl Target {
         project.clips.iter().position(|c| c.source == ClipSource::Pattern { index: pattern } && c.start == self.start && c.offset == self.offset)
     }
 
-    /// Places the take's segment of a pattern on the playlist: it lengthens the clip already there, or adds one on a free track.
     fn place(self, s: &mut Session, pattern: usize, start: Tick, len: Tick, end: Tick) -> Result<()> {
         let extent = s.project.pattern_len(pattern).max(start.saturating_add(len));
         let len = extent.saturating_sub(self.offset).min(end.saturating_sub(self.start)).max(1);
@@ -307,7 +302,6 @@ impl Target {
 }
 
 /// A note in the score log.
-#[derive(Clone)]
 struct Played {
     strike: u64,
     /// The id of the channel it was played on.
@@ -448,29 +442,8 @@ impl Live {
 /// playback, unless `play` is false (a record marker arms Record and must not restart a stopped song).
 fn arm(s: &mut Session, p: &Value) -> Result<Value> {
     let was = s.live.armed;
-    let next = flag(p, "on")?.unwrap_or(!was);
-    // A pin from an earlier confined request is dropped by an unconfined arm once nothing plays. A confined
-    // disarm keeps them: the take it may still commit is checked against the folders its request pinned.
-    if !s.with_renderer(|r| r.playing) && s.read_roots.is_none() && s.write_roots.is_none() {
-        s.record_roots.clear();
-    }
     let play = flag(p, "play")?.unwrap_or(true) && s.record.play_on_record;
-    // A record marker the song passes arms Record from the desktop with `marker` set: the take it starts is pinned to the
-    // folders the last confined command that ran during playback was granted (`playback_grants`), however it was reached.
-    // Only a take that records audio writes to a folder, so a MIDI or automation arm is not pinned (and not refused).
-    let marker = flag(p, "marker")?.unwrap_or(false);
-    s.live.armed = next;
-    if !next {
-        s.marker_grants = None;
-    }
-    if let Some(folders) = s.playback_grants.clone().filter(|_| marker && next && !was) {
-        if s.record_audio {
-            s.pin_record_roots(&folders)?;
-        } else {
-            // A MIDI or automation arm records no audio, so it pins nothing now: the folders wait for audio to be enabled.
-            s.marker_grants = Some(folders);
-        }
-    }
+    s.live.armed = flag(p, "on")?.unwrap_or(!was);
     if s.live.armed && !was && play && !s.with_renderer(|r| r.playing) {
         // The renderer hears that Record is armed before it starts, so a count-in or a wait happens.
         s.sync();
@@ -791,25 +764,20 @@ fn as_step(s: &mut Session, event: &Value, pass: Option<&mut Pass>, played: Opti
 /// Stops, and takes back what the take in progress recorded: its notes by undoing its one step
 /// (redo has them), its audio by telling the frontend to let the take go.
 fn cancel(s: &mut Session, _: &Value) -> Result<Value> {
-    s.with_renderer(Renderer::stop);
-    s.live.cancelled = true;
     // Only a take whose step is still in the history can be undone. The steps are counted first: a
     // step may bring the project back as a copy (with the plugin settings stored since), not as `before`.
-    let before = s.live.pass.take().and_then(|pass| pass.before);
-    let at = before.and_then(|before| s.undo.iter().rposition(|(old, ..)| Arc::ptr_eq(old, &before)));
-    for _ in 0..at.map_or(0, |at| s.undo.len() - at) {
-        s.step_history(true);
-    }
-    Ok(json!({"notes": at.is_some()}))
+    let before = s.live.pass.as_ref().and_then(|pass| pass.before.as_ref());
+    let steps = before.and_then(|before| s.undo.iter().rposition(|(old, ..)| Arc::ptr_eq(old, before))).map_or(0, |at| s.undo.len() - at);
+    s.may_step(true, steps)?;
+    s.with_renderer(Renderer::stop);
+    s.live.cancelled = true;
+    s.live.pass = None;
+    let undone = steps > 0 && (0..steps).all(|_| matches!(s.step_history(true), Ok(true)));
+    Ok(json!({"notes": undone}))
 }
 
 /// Arms the audio input and Record and plays, in song mode: audio is recorded into the playlist.
 fn one_click(s: &mut Session, p: &Value) -> Result<Value> {
-    // Only an unconfined session drops the folders earlier confined takes pinned: a confined request
-    // never clears another's grants.
-    if s.read_roots.is_none() && s.write_roots.is_none() && !s.with_renderer(|r| r.playing) {
-        s.record_roots.clear();
-    }
     (s.record_audio, s.live.armed) = (true, true);
     if !s.song_mode {
         core(s, "transport.mode", &json!({"mode": "song"}))?;

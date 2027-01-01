@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 
 use craft_mcp::roots::{Access, Roots};
 use loopcraft_audio::song_secs;
-use loopcraft_audiofile::{WavFormat, encode_wav, mark_wav, try_encode_wav};
+use loopcraft_audiofile::{WavFormat, mark_wav, try_encode_wav};
 use loopcraft_dsp::AudioBuffer;
 use loopcraft_project::{Clip, ClipSource, Project, Tick, sampler};
 use serde_json::{Value, json};
@@ -54,11 +54,7 @@ use crate::{Error, Result, Session};
 
 pub const COMMANDS: &[Command] = &[
     cmd("options.recordAudio", "Record audio input", "Options/Record audio input", "", "on? (toggles when omitted)", |s, p| {
-        let on = flag(p, "on")?.unwrap_or(!s.record_audio);
-        if on && s.write_roots.is_some() {
-            s.recordings_dir()?;
-        }
-        s.record_audio = on;
+        s.record_audio = flag(p, "on")?.unwrap_or(!s.record_audio);
         Ok(json!({"on": s.record_audio}))
     }),
     cmd(
@@ -157,6 +153,8 @@ pub struct TakeFile {
     limit: u64,
     /// The longest take, in seconds at the output's rate.
     longest: f64,
+    /// The grants it was begun under. It is kept in another folder only if they let it be written there.
+    grants: Option<Roots>,
     /// What went wrong writing it, or that it reached its longest: what came before is kept.
     trouble: Option<String>,
     /// Why the file's length could not be told after a write failed: reading it back says so.
@@ -318,6 +316,7 @@ impl TakeFile {
             samples: 0,
             limit: 0,
             longest,
+            grants: None,
             trouble: None,
             unmeasured: None,
             cut: false,
@@ -799,6 +798,16 @@ fn record_import(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"channel": channel, "clip": clip["clip"], "track": track, "path": path}))
 }
 
+/// Whether nothing has the name `path`: a link has it too, though it leads nowhere, as a write would
+/// follow it.
+pub(crate) fn is_free(path: &Path) -> bool {
+    path.symlink_metadata().is_err()
+}
+
+fn unmade(e: loopcraft_audiofile::Error) -> Error {
+    Error::Io(format!("the WAV file could not be made: {e}"))
+}
+
 impl Session {
     /// Where takes are written: `recordings` beside the project file, or in the user data folder
     /// while the project has never been saved.
@@ -807,57 +816,21 @@ impl Session {
             Some(path) => Path::new(path).parent().map(Path::to_path_buf),
             None => crate::autosave::data_dir(),
         };
-        let dir = base.map(|dir| dir.join("recordings")).ok_or_else(|| Error::Io("no folder to keep recordings in: save the project first".into()))?;
-        self.check_record_write(&dir)
-            .map_err(|e| Error::BadParam(format!("cannot write to {}: {e}; use file.saveAs inside a write root first", dir.display())))?;
-        Ok(dir)
+        base.map(|dir| dir.join("recordings")).ok_or_else(|| Error::Io("no folder to keep recordings in: save the project first".into()))
     }
 
-    /// Whether a take pinned by a confined request has no folder it may be kept in now (the project moved
-    /// or the grants no longer cover it). Its capture is then kept where it was recorded, not discarded.
-    pub fn take_folder_refused(&self) -> bool {
-        (!self.record_roots.is_empty() || self.take_dir.is_some()) && self.take_dir().is_err()
+    /// [`Session::recordings_dir`], for a command that is about to write a file there ([`Session::may_write`]).
+    pub(crate) fn output_dir(&self) -> Result<PathBuf> {
+        let dir = self.recordings_dir()?;
+        self.may_write(&dir).map(|()| dir)
     }
 
-    /// The folder a take is kept in: the folder of the project it started in, which its capture was made beside. The
-    /// open project may have changed since (a bridged open during the take), so the commit does not look at it. The
-    /// folder is checked against the write grants in force now. A take that recorded none uses the open project's.
-    pub(crate) fn take_dir(&self) -> Result<PathBuf> {
-        match &self.take_dir {
-            Some(dir) => self.check_record_write(dir).map(|()| dir.clone()),
-            None => self.recordings_dir(),
-        }
-    }
-
-    /// Checks `path` for writing against every write-root set in force: each set pinned by a
-    /// confined request that started a take, and the roots of the request running now. All must allow it.
-    fn check_record_write(&self, path: &Path) -> Result<()> {
-        for set in &self.record_roots {
-            let pinned = Roots::new(&[], set).map_err(|e| Error::BadParam(e.to_string()))?;
-            pinned.check(path, Access::Write).map_err(|e| Error::BadParam(e.to_string()))?;
-        }
-        if let Some(roots) = &self.write_roots {
-            roots.check(path, Access::Write).map_err(|e| Error::BadParam(e.to_string()))?;
-        }
-        Ok(())
-    }
-
-    /// Pins the write folders of a confined request that started a take, and checks the recordings
-    /// folder against them now. A refused folder leaves the earlier pins as they were. A request
-    /// without write folders cannot start a take, so it is refused.
-    pub(crate) fn pin_record_roots(&mut self, folders: &[PathBuf]) -> Result<()> {
-        if folders.is_empty() {
-            return Err(Error::BadParam("Record needs write_roots: takes are kept in the recordings folder beside the project".into()));
-        }
-        let previous = self.record_roots.clone();
-        if !self.record_roots.iter().any(|set| set.as_slice() == folders) {
-            self.record_roots.push(folders.to_vec());
-        }
-        if let Err(e) = self.recordings_dir() {
-            self.record_roots = previous;
-            return Err(e);
-        }
-        Ok(())
+    /// Where a take is kept: the recordings folder, or beside its capture when that folder is another
+    /// by now and not in the write roots the take was begun under.
+    fn take_dir(&self, capture: Option<&TakeFile>) -> Result<PathBuf> {
+        let dir = self.recordings_dir();
+        let begun_in = capture.filter(|capture| dir.as_ref().is_ok_and(|dir| crate::granted(capture.grants.as_ref(), dir, Access::Write).is_err()));
+        begun_in.and_then(|capture| capture.path.parent()).map_or(dir, |dir| Ok(dir.to_path_buf()))
     }
 
     /// Keeps a recorded take that capture began at `start_tick`: cuts the latency it is handed
@@ -867,18 +840,7 @@ impl Session {
     /// playlist clip: on the armed track, else the one `free_track` picks. All of it is one undo
     /// step. Undo leaves the files on disk.
     pub fn commit_take(&mut self, audio: AudioBuffer, start_tick: u32, take: &Take) -> Result<Value> {
-        let kept = self.commit_take_from(audio, start_tick, take, None);
-        self.release_record_roots();
-        kept
-    }
-
-    /// Drops the roots pinned for recording once Record is off, so that a later desktop take is
-    /// not checked against a confined command's roots.
-    fn release_record_roots(&mut self) {
-        // Playback may still reach a record marker and arm the next take: its folders stay pinned while it runs.
-        if !self.live.armed && !self.with_renderer(|r| r.playing) {
-            self.record_roots.clear();
-        }
+        self.commit_take_from(audio, start_tick, take, None)
     }
 
     /// [`Session::commit_take`] of the take read back from `capture`: when there is no room on the
@@ -886,13 +848,10 @@ impl Session {
     /// recorded instead, each pass the part of it the pass is, and keeps it. None of its audio is
     /// written, so nothing the disk refuses can cost the take; the result's `notice` says so.
     pub fn commit_captured_take(&mut self, audio: AudioBuffer, start_tick: u32, take: &Take, capture: &mut TakeFile) -> Result<Value> {
-        let kept = self.commit_take_from(audio, start_tick, take, Some(capture));
-        self.release_record_roots();
-        kept
+        // (Whoever's command runs as it ends, the take is kept as it was begun.)
+        self.held_to(capture.grants.clone(), |s| s.commit_take_from(audio, start_tick, take, Some(capture)))
     }
 
-    /// Keeps a take as the audio of the project: the passes of it are cut, the latency and the punch applied, and each kept pass
-    /// is written as a file into the take's folder ([`Session::take_dir`]), or into the capture's own file when no folder is left.
     fn commit_take_from(&mut self, mut audio: AudioBuffer, start_tick: u32, take: &Take, capture: Option<&mut TakeFile>) -> Result<Value> {
         if audio.frames() == 0 || audio.sample_rate == 0 {
             return Err(Error::BadParam("the take is empty: nothing was recorded".into()));
@@ -925,12 +884,20 @@ impl Session {
             None => format!("Track {}", track + 1),
         });
         let track = armed.unwrap_or_else(|| free_track(&self.project));
+        // A take the playlist would refuse (every track locked) is not written at all: the file it was
+        // captured into stays the take as recorded. (Its channel's id is the one `Project::add_channel`
+        // will give it.)
+        let id = self.project.channels.iter().map(|c| c.id).max().map_or(1, |m| m.saturating_add(1));
+        if let Err(refused) = fits_track(&self.project, track, &ClipSource::Audio { channel: id }) {
+            return Err(Error::Io(if let Error::BadParam(why) = refused { why } else { refused.to_string() }));
+        }
         let insert = armed.and_then(|track| lone_insert(&self.project, track));
         let group = if passes.len() > 1 { crate::workspace::free_group(&self.project.clips.iter().map(|c| c.group).collect()) } else { 0 };
         let (mut out, mut clips, mut step, mut notes) = (Value::Null, Vec::new(), String::new(), None);
         let named = |n: u32| name.as_ref().map_or_else(|| format!("Take {n}.wav"), |name| format!("{name} take {n}.wav"));
         // Every pass is written before any is placed, so a full disk is met before the file the
         // take was captured into is given up.
+        let dir = self.take_dir(capture.as_deref());
         let (mut kept_passes, mut failure) = (Vec::<Kept>::with_capacity(passes.len()), None);
         let written = |kept_passes: &mut [Kept]| {
             for path in kept_passes.iter_mut().filter_map(|kept| kept.path.take()) {
@@ -952,7 +919,7 @@ impl Session {
                 0 => Err("the WAV file could not be made: no frame of the take is left at the rate it is kept at".to_string()),
                 _ => try_encode_wav(&kept, format).map_err(|e| format!("the WAV file could not be made: {e}")),
             };
-            match wav.map(|wav| self.take_dir().and_then(|dir| self.keep_bytes_in(&dir, &wav, named))) {
+            match wav.map(|wav| Self::keep_bytes_in(dir.as_ref().map_err(Clone::clone)?, &wav, named)) {
                 Ok(Ok(path)) => kept_passes.push(Kept { start: pass.start, audio: Some(kept), path: Some(path), part: None }),
                 Ok(Err(Error::Io(e))) | Err(e) => {
                     // (Kept in its capture, every pass is: nothing more need be written.)
@@ -966,15 +933,6 @@ impl Session {
             }
         }
         if let Some(e) = failure {
-            // A take the playlist would refuse (every track locked) is not written over the file it
-            // was captured into: that stays the take as recorded, and the refusal is told with the disk's.
-            // (Its channel's id is the one `Project::add_channel` will give it.)
-            let id = self.project.channels.iter().map(|c| c.id).max().map_or(1, |m| m.saturating_add(1));
-            if let Err(refused) = fits_track(&self.project, track, &ClipSource::Audio { channel: id }) {
-                written(&mut kept_passes);
-                let refused = if let Error::BadParam(why) = refused { why } else { refused.to_string() };
-                return Err(Error::Io(format!("{e}. {refused}")));
-            }
             let Some(capture) = capture else {
                 written(&mut kept_passes);
                 return Err(Error::Io(e));
@@ -1060,7 +1018,7 @@ impl Session {
         if parts.is_empty() {
             return Err("nothing of the take is in it".into());
         }
-        let to = self.take_dir().and_then(|dir| Self::free_file(&dir, name)).unwrap_or_else(|_| capture.path().to_path_buf());
+        let to = self.take_dir(Some(capture)).and_then(|dir| Self::free_file(&dir, name)).unwrap_or_else(|_| capture.path().to_path_buf());
         let at = capture.play_as_recorded(&to).map_err(|e| format!("{}: {e}", capture.path().display()))?;
         let path = at.to_str().map(str::to_string).ok_or_else(|| format!("{}: the path is not valid Unicode", at.display()))?;
         let unread = |e: String| format!("{path}: {e}");
@@ -1103,35 +1061,30 @@ impl Session {
     /// Writes `audio` as a new 24-bit WAV in the recordings folder and returns its path. The file
     /// is the first of `name(1)`, `name(2)`… that is not there yet: never over an earlier one.
     pub(crate) fn keep_wav(&self, audio: &AudioBuffer, name: impl Fn(u32) -> String) -> Result<String> {
-        self.keep_bytes(&encode_wav(audio, WavFormat::Pcm24), name)
+        Self::keep_wav_in(&self.output_dir()?, audio, name)
+    }
+
+    /// [`Session::keep_wav`] in the folder `dir`. Audio the encoder makes nothing of is an error, and no file.
+    pub(crate) fn keep_wav_in(dir: &Path, audio: &AudioBuffer, name: impl Fn(u32) -> String) -> Result<String> {
+        Self::keep_bytes_in(dir, &try_encode_wav(audio, WavFormat::Pcm24).map_err(unmade)?, name)
     }
 
     /// [`Session::keep_wav`] in `format`, with a cue point at each of `markers` (frames) in the
     /// file. Audio the encoder makes nothing of is an error, and no file.
     pub(crate) fn keep_marked_wav(&self, audio: &AudioBuffer, markers: &[usize], format: WavFormat, name: impl Fn(u32) -> String) -> Result<String> {
-        let unmade = |e: loopcraft_audiofile::Error| Error::Io(format!("the WAV file could not be made: {e}"));
+        let dir = self.output_dir()?;
         let wav = mark_wav(try_encode_wav(audio, format).map_err(unmade)?, markers).map_err(unmade)?;
-        self.keep_bytes(&wav, name)
+        Self::keep_bytes_in(&dir, &wav, name)
     }
 
-    /// Writes `bytes` as a new file in the recordings folder, as [`Session::keep_wav`] does.
-    fn keep_bytes(&self, bytes: &[u8], name: impl Fn(u32) -> String) -> Result<String> {
-        let dir = self.recordings_dir()?;
-        self.keep_bytes_in(&dir, bytes, name)
-    }
-
-    /// Writes `bytes` as a new file in `dir` (checked against the write grants in force), as [`Session::keep_bytes`] does.
-    fn keep_bytes_in(&self, dir: &Path, bytes: &[u8], name: impl Fn(u32) -> String) -> Result<String> {
+    /// Writes `bytes` as a new file in the folder `dir`, as [`Session::keep_wav`] does.
+    fn keep_bytes_in(dir: &Path, bytes: &[u8], name: impl Fn(u32) -> String) -> Result<String> {
         let io = |at: &Path, e: std::io::Error| Error::Io(format!("{}: {e}", at.display()));
         std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
         // Made new, never opened over a file another session made under the same name meanwhile:
         // then the next free name is taken, and only a file made here is ever removed.
         let mut made = Err(Error::Io(format!("{}: no free file name", dir.display())));
         for file in (1..=MAX_TAKES).map(|n| dir.join(name(n))) {
-            // A name that links outside the write roots is skipped like an occupied one: the next name is tried.
-            if self.check_record_write(&file).is_err() {
-                continue;
-            }
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {
                 Ok(out) => {
                     made = Ok((file, out));
@@ -1158,961 +1111,31 @@ impl Session {
         written.map_err(|e| io(&file, e))
     }
 
-    /// The first of `name(1)`, `name(2)`… in `dir` that is not there yet (skipping dangling links).
+    /// The first of `name(1)`, `name(2)`… in `dir` that is not there yet.
     fn free_file(dir: &Path, name: impl Fn(u32) -> String) -> Result<PathBuf> {
-        (1..=MAX_TAKES)
-            .map(|n| dir.join(name(n)))
-            .find(|f| std::fs::symlink_metadata(f).is_err())
-            .ok_or_else(|| Error::Io(format!("{}: no free file name", dir.display())))
+        (1..=MAX_TAKES).map(|n| dir.join(name(n))).find(|f| is_free(f)).ok_or_else(|| Error::Io(format!("{}: no free file name", dir.display())))
     }
 
     /// A take to capture into ([`TakeFile`]): an unfinished one in the recordings folder, made
-    /// when the input runs.
+    /// when the input runs. This is where it is held to write roots: once begun, a take is kept.
     pub fn take_file(&self) -> Result<TakeFile> {
+        let (dir, grants) = (self.recordings_dir()?, self.recording_grants().cloned());
+        crate::granted(grants.as_ref(), &dir, Access::Write)?;
         let longest = longest_take_secs(self.with_renderer(|r| r.sample_rate()));
-        Ok(TakeFile::new(Self::free_file(&self.recordings_dir()?, |n| format!("Unfinished take {n}.wav"))?, longest))
+        let mut file = TakeFile::new(Self::free_file(&dir, |n| format!("Unfinished take {n}.wav"))?, longest);
+        file.grants = grants;
+        Ok(file)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use loopcraft_audiofile::encode_wav;
     use loopcraft_project::{ClipSource, PluginKind};
 
     use super::*;
 
-    /// A confined request that started a take pins its write folder: a recordings folder outside it
-    /// is refused after the project moves, and a refused pin is not kept while the earlier one is.
-    #[test]
-    fn a_take_checks_the_folders_its_confined_request_pinned() {
-        let (mut s, dir) = session("pinned-takes");
-        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        s.record_audio = true;
-        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
-        s.pin_record_roots(std::slice::from_ref(&inside)).unwrap();
-        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
-        assert!(s.recordings_dir().is_err(), "a recordings folder outside the pinned folder must be refused");
-        let elsewhere = dir.join("elsewhere");
-        std::fs::create_dir_all(&elsewhere).unwrap();
-        assert!(s.pin_record_roots(std::slice::from_ref(&elsewhere)).is_err(), "a pin that does not cover the recordings folder must fail");
-        assert_eq!(s.record_roots, vec![vec![inside.clone()]], "the earlier pin stays as it was");
-        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
-        assert!(s.recordings_dir().is_ok(), "a recordings folder inside the pinned folder is allowed");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A confined request that turns Record off keeps the folders its take was pinned to: the take still to be
-    /// committed is checked against them, not against no folder at all.
-    #[test]
-    fn a_confined_disarm_keeps_the_take_pins() {
-        let (mut s, dir) = session("disarm-keeps-pins");
-        let inside = dir.join("inside");
-        std::fs::create_dir_all(&inside).unwrap();
-        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
-        s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
-        s.pin_record_roots(std::slice::from_ref(&inside)).unwrap();
-        s.live.armed = true;
-        // The take is open in the desktop: its capture is still to be committed.
-        s.set_take_open(true);
-        s.execute("transport.record", &json!({"on": false})).unwrap();
-        assert_eq!(s.record_roots, vec![vec![inside.clone()]], "the pin stays until the take is committed");
-        assert!(!s.take_folder_refused(), "the pinned folder still takes the recording");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A record marker added by a confined request during playback pins nothing itself: the request's folders are
-    /// remembered as the playback's grants, and the take the marker starts later is pinned to them.
-    #[test]
-    fn a_record_marker_added_during_playback_remembers_its_folders_for_the_take() {
-        let (mut s, dir) = session("marker-during-playback");
-        let inside = dir.join("inside");
-        std::fs::create_dir_all(&inside).unwrap();
-        let (dir, inside) = (dir.canonicalize().unwrap(), inside.canonicalize().unwrap());
-        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
-        // Unconfined desktop playback first: the request's grants come with the request, as the bridge sends them.
-        s.execute("transport.play", &json!({})).unwrap();
-        assert!(s.with_renderer(|r| r.playing), "playback runs");
-        s.record_audio = true;
-        s.set_take_open(true);
-        assert!(!s.live.armed && s.record_roots.is_empty(), "Record is not armed, and nothing is pinned, before the marker");
-        let reply = s.control(
-            "engine.executeConfined",
-            &json!({"command": "marker.add", "params": {"kind": "record", "tick": 480}, "read_roots": [dir], "write_roots": [inside]}),
-        );
-        assert!(matches!(reply, Some(Ok(_))), "{reply:?}");
-        assert!(s.record_roots.is_empty(), "the request pins nothing: the take it may start is pinned when it starts");
-        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the request's folders are remembered during playback");
-        s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).unwrap();
-        assert_eq!(s.record_roots, vec![vec![inside.clone()]], "the marker's take is pinned to the remembered folders");
-        s.execute("transport.stop", &json!({})).unwrap();
-        s.set_take_open(false);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A confined switch to song mode during playback that is already running pins nothing itself: its folders are
-    /// remembered as the playback's grants, and a record marker the song then reaches starts a take pinned to them.
-    #[test]
-    fn a_song_switch_during_playback_remembers_its_folders_for_a_marker_take() {
-        let (mut s, dir) = session("song-switch-pins");
-        let inside = dir.join("inside");
-        std::fs::create_dir_all(&inside).unwrap();
-        let (dir, inside) = (dir.canonicalize().unwrap(), inside.canonicalize().unwrap());
-        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
-        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
-        s.execute("transport.play", &json!({})).unwrap();
-        s.record_audio = true;
-        s.set_take_open(true);
-        assert!(s.record_roots.is_empty(), "nothing is pinned before the switch");
-        let reply = s
-            .control("engine.executeConfined", &json!({"command": "transport.mode", "params": {"mode": "song"}, "read_roots": [dir], "write_roots": [inside]}));
-        assert!(matches!(reply, Some(Ok(_))), "{reply:?}");
-        assert!(s.record_roots.is_empty(), "the switch pins nothing");
-        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the switch's folders are remembered during playback");
-        s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).unwrap();
-        assert_eq!(s.record_roots, vec![vec![inside.clone()]], "the marker's take is pinned to them");
-        s.execute("transport.stop", &json!({})).unwrap();
-        s.set_take_open(false);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A redo that restores a record marker during confined playback is not refused at its time. The folders it is granted
-    /// are none here, so a take that a marker then starts is refused at its start, and stays unarmed.
-    #[test]
-    fn a_redo_during_confined_playback_is_not_refused_and_the_take_it_starts_is_refused() {
-        let (mut s, dir) = session("redo-during-playback");
-        let inside = dir.join("inside");
-        std::fs::create_dir_all(&inside).unwrap();
-        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
-        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
-        s.execute("edit.undo", &json!({})).unwrap();
-        assert!(s.can_redo() && !s.can_undo(), "the marker's step is undone");
-        s.execute("transport.play", &json!({})).unwrap();
-        s.record_audio = true;
-        s.read_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
-        s.execute("edit.redo", &json!({})).expect("a redo is not refused at its time");
-        assert!(s.project.markers.iter().any(|m| m.kind == loopcraft_project::MarkerKind::Record), "the marker is restored");
-        assert_eq!(s.playback_grants, Some(Vec::new()), "the redo grants no write folder during playback");
-        assert!(
-            s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).is_err(),
-            "a take with no write folder is refused at its start"
-        );
-        assert!(!s.live.armed, "the refused take is not armed");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A loop clear during unarmed song playback with audio recording on is not refused at its time. It remembers the
-    /// playback's write folders, and a take the record marker beyond the loop starts is refused where they do not cover it.
-    #[test]
-    fn a_loop_change_that_reaches_a_record_marker_is_a_take_start() {
-        let (mut s, dir) = session("loop-reaches-marker");
-        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
-        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
-        s.execute("transport.loop", &json!({"start": 0, "end": 240})).unwrap();
-        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
-        s.execute("transport.play", &json!({})).unwrap();
-        s.record_audio = true;
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        s.execute("transport.clearLoop", &json!({})).expect("the clear is not refused at its time");
-        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the clear's folders are remembered during playback");
-        assert!(
-            s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).is_err(),
-            "the marker the cleared loop reaches is a take outside the write folders"
-        );
-        assert!(!s.live.armed, "the refused take is not armed");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A settings change during confined playback is not refused at its time: it arms nothing, and its folders are
-    /// remembered as the playback's grants.
-    #[test]
-    fn a_settings_change_during_confined_playback_is_not_refused() {
-        let (mut s, dir) = session("refused-settings-audio");
-        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
-        s.execute("options.set", &json!({"record_audio": true})).unwrap();
-        s.record_audio = false;
-        s.execute("transport.play", &json!({})).unwrap();
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        s.execute("options.set", &json!({"record_audio": true, "backups_keep": 7})).expect("a settings change is not refused at its time");
-        assert!(!s.live.armed, "a settings change arms nothing");
-        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the change's folders are remembered during playback");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A settings change during confined playback is not refused at its time, and leaves the live punch setting as it was:
-    /// the saved preferences do not hold a live-only option.
-    #[test]
-    fn a_settings_change_during_confined_playback_keeps_the_live_punch() {
-        let (mut s, dir) = session("refused-live-record");
-        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
-        s.execute("options.set", &json!({"record_audio": true, "punch": false})).unwrap();
-        s.record_audio = false;
-        s.execute("transport.play", &json!({})).unwrap();
-        s.record.punch = true;
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        s.execute("options.set", &json!({"record_audio": true, "backups_keep": 7})).expect("a settings change is not refused at its time");
-        assert!(s.record.punch, "the live punch setting is kept: the saved preferences do not overwrite it");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A loop clear during confined playback is not refused at its time, and leaves the project's markers as they were.
-    #[test]
-    fn a_loop_clear_during_confined_playback_keeps_the_markers() {
-        let (mut s, dir) = session("refused-loop-kept");
-        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
-        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
-        s.execute("transport.loop", &json!({"start": 0, "end": 240})).unwrap();
-        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
-        s.execute("transport.play", &json!({})).unwrap();
-        s.record_audio = true;
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        s.execute("transport.clearLoop", &json!({})).expect("the clear is not refused at its time");
-        assert_eq!(s.loop_range, None, "the loop is cleared");
-        assert_eq!(s.project.markers.len(), 1, "the project's markers are kept");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A loop marker removal during unarmed song playback is not refused at its time. It remembers the playback's write
-    /// folders, and a take the record marker beyond the loop starts is refused where they do not cover it.
-    #[test]
-    fn a_marker_loop_change_that_reaches_a_record_marker_is_a_take_start() {
-        let (mut s, dir) = session("marker-loop-reaches");
-        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
-        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
-        s.execute("marker.add", &json!({"kind": "loop", "tick": 0})).unwrap();
-        s.execute("marker.add", &json!({"kind": "loop", "tick": 240})).unwrap();
-        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
-        s.execute("transport.play", &json!({})).unwrap();
-        s.record_audio = true;
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        let loop_end = s.project.markers.iter().position(|m| m.kind == loopcraft_project::MarkerKind::Loop && m.tick == 240).unwrap();
-        s.execute("marker.remove", &json!({"marker": loop_end})).expect("the removal is not refused at its time");
-        assert_eq!(s.project.markers.len(), 2, "the loop marker is removed");
-        assert!(
-            s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).is_err(),
-            "the record marker the removed loop reached is a take outside the write folders"
-        );
-        assert!(!s.live.armed, "the refused take is not armed");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A bridged `file.open` during a confined take that is still open in the desktop is refused: the take is committed
-    /// into the project it started in, so an opened project must not receive it. Each stop comes first: with
-    /// `disarm_on_stop` the stop turns Record off, and the pins must still hold until the desktop ends the take.
-    #[test]
-    fn a_bridged_open_during_a_take_is_refused() {
-        for disarm in [false, true] {
-            let (mut s, dir) = session(if disarm { "open-during-take-disarm" } else { "open-during-take" });
-            crate::scope::isolate();
-            let (inside, other) = (dir.join("inside"), dir.join("other"));
-            std::fs::create_dir_all(&inside).unwrap();
-            std::fs::create_dir_all(&other).unwrap();
-            let elsewhere = other.join("b.loopproj");
-            Session::default().execute("file.saveAs", &json!({"path": elsewhere.to_str().unwrap()})).unwrap();
-            s.execute("options.disarmOnStop", &json!({"on": disarm})).unwrap();
-            s.record_audio = true;
-            s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
-            s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&inside)).unwrap());
-            s.pin_record_roots(std::slice::from_ref(&inside)).unwrap();
-            s.live.armed = true;
-            s.set_take_open(true);
-            s.execute("transport.stop", &json!({})).unwrap();
-            assert_eq!(!s.live.armed, disarm, "the stop turns Record off only with disarm_on_stop");
-            let opened = s.execute("file.open", &json!({"path": elsewhere.to_str().unwrap()}));
-            assert!(opened.is_err(), "a bridged open is refused while the take is open (disarm {disarm}): {opened:?}");
-            assert_eq!(
-                s.path.as_deref(),
-                Some(inside.join("song.loopproj").to_str().unwrap()),
-                "the project stays the one the take started in (disarm {disarm})"
-            );
-            assert!(!s.record_roots.is_empty(), "the pins hold while the take is open (disarm {disarm})");
-            assert!(!s.take_folder_refused(), "the take's folder is still the one it started in (disarm {disarm})");
-            assert_eq!(s.take_dir().unwrap(), inside.join("recordings"), "the take's folder is the one it started in (disarm {disarm})");
-            s.set_take_open(false);
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-    }
-
-    /// Removing a Stop (end) marker during confined song playback is not refused at its time: nothing is predicted about
-    /// the record marker beyond it. The request is remembered as the last confined command during playback, and a take
-    /// that starts later is pinned to its folders.
-    #[test]
-    fn a_confined_stop_marker_removal_during_playback_is_not_refused_and_remembers_its_folders() {
-        let (mut s, dir) = session("stop-marker-reaches");
-        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
-        s.execute("marker.add", &json!({"kind": "end", "tick": 240})).unwrap();
-        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
-        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
-        s.execute("transport.play", &json!({})).unwrap();
-        s.record_audio = true;
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        let end = s.project.markers.iter().position(|m| m.kind == loopcraft_project::MarkerKind::End).unwrap();
-        s.execute("marker.remove", &json!({"marker": end})).expect("the removal is not refused at its time");
-        assert_eq!(s.project.markers.len(), 1, "the Stop marker is gone");
-        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the confined removal during playback is remembered");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A confined command during quantized playback remembers its folders; a take that a record marker starts from the
-    /// song is then pinned to them at its start, and is refused there when they do not cover its recordings. The command
-    /// that seeks itself is not refused: nothing is predicted at its time. The desktop arms the take with `marker` set.
-    #[test]
-    fn a_confined_seek_during_quantized_playback_grants_the_marker_take_its_folders() {
-        let (mut s, dir) = session("queued-seek-record");
-        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
-        s.execute("playlist.quantizeJumps", &json!({"value": "bar"})).unwrap();
-        s.execute("marker.add", &json!({"kind": "jump", "tick": 96, "to": 0})).unwrap();
-        s.execute("marker.add", &json!({"kind": "end", "tick": 240})).unwrap();
-        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
-        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
-        s.execute("transport.play", &json!({})).unwrap();
-        s.record_audio = true;
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        s.execute("transport.seek", &json!({"tick": 300})).unwrap();
-        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "a confined command during playback remembers its folders");
-        // The bridge restores the desktop's grants, which are none: the song passes the record marker and the desktop arms.
-        s.write_roots = None;
-        assert!(
-            s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).is_err(),
-            "the take is pinned to the remembered folders, which do not cover its recordings"
-        );
-        assert!(!s.live.armed, "the refused take does not arm Record");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The same take, with the remembered folders covering its recordings: it starts and is pinned there. An unconfined stop
-    /// that stops playback forgets the remembered folders.
-    #[test]
-    fn a_marker_take_is_pinned_to_the_grants_it_inherits_and_an_unconfined_stop_forgets_them() {
-        let (mut s, dir) = session("queued-seek-record-granted");
-        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
-        s.execute("marker.add", &json!({"kind": "jump", "tick": 96})).unwrap();
-        s.execute("marker.add", &json!({"kind": "end", "tick": 240})).unwrap();
-        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
-        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
-        s.execute("transport.play", &json!({})).unwrap();
-        s.record_audio = true;
-        s.write_roots = Some(Roots::new(&[], &[inside.clone(), outside.clone()]).unwrap());
-        s.execute("transport.seek", &json!({"tick": 300})).unwrap();
-        s.write_roots = None;
-        s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).unwrap();
-        assert!(s.live.armed && !s.record_roots.is_empty(), "the marker's take starts and holds the grants");
-        assert!(!s.take_folder_refused(), "the take's recordings are inside a granted folder");
-        s.execute("transport.stop", &json!({})).unwrap();
-        assert_eq!(s.playback_grants, None, "an unconfined stop forgets the remembered folders");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// An unrelated confined command during playback, with a record marker in the song, is not refused: no part of it starts
-    /// a take, so it runs as it would anywhere else.
-    #[test]
-    fn an_unrelated_confined_command_during_playback_is_not_refused() {
-        let (mut s, dir) = session("unrelated-during-playback");
-        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
-        s.execute("marker.add", &json!({"kind": "end", "tick": 240})).unwrap();
-        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
-        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
-        s.execute("transport.play", &json!({})).unwrap();
-        s.record_audio = true;
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        s.execute("channel.add", &json!({"kind": "pluck"})).expect("an unrelated command is not refused during playback");
-        assert!(!s.live.armed, "nothing it does arms Record");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A confined request that would replace the project during a take is refused before it runs: playback, the take and the
-    /// recovery copy of the unsaved work all survive it.
-    #[test]
-    fn a_confined_project_replacement_during_a_take_leaves_playback_the_take_and_the_recovery_copy() {
-        let (mut s, dir) = session("replace-during-take");
-        crate::scope::isolate();
-        let (project, other) = (dir.join("project"), dir.join("other"));
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(&other).unwrap();
-        crate::autosave::set_data_dir(dir.join("data"));
-        s.path = Some(project.join("song.loopproj").to_str().unwrap().to_string());
-        s.execute("transport.play", &json!({})).unwrap();
-        s.execute("channel.add", &json!({"kind": "pluck"})).unwrap();
-        s.record_audio = true;
-        s.live.armed = true;
-        s.set_take_open(true);
-        assert!(s.autosave().unwrap(), "the unsaved work has a recovery copy");
-        assert!(crate::autosave::recovery().is_some());
-        let elsewhere = other.join("b.loopproj");
-        Session::default().execute("file.saveAs", &json!({"path": elsewhere.to_str().unwrap()})).unwrap();
-        s.read_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&other), std::slice::from_ref(&other)).unwrap());
-        s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&other), std::slice::from_ref(&other)).unwrap());
-        let refused = s.execute("file.open", &json!({"path": elsewhere.to_str().unwrap()}));
-        assert!(refused.is_err(), "a confined open during a take is refused: {refused:?}");
-        s.read_roots = None;
-        s.write_roots = None;
-        assert!(s.with_renderer(|r| r.playing), "playback goes on");
-        assert!(s.live.armed && s.take_open, "the take stays armed and open");
-        assert!(crate::autosave::recovery().is_some(), "the recovery copy is not removed");
-        assert_eq!(s.path.as_deref(), Some(project.join("song.loopproj").to_str().unwrap()), "the project is the one it was");
-        s.set_take_open(false);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A take the desktop starts with no pinned folders is kept in the folder of the project it started in. A bridged
-    /// request that tries to open another project during the take (under grants for that folder only) is refused, so
-    /// the commit still lands in the project the take started in.
-    #[test]
-    fn a_desktop_take_is_kept_in_the_project_it_started_in() {
-        let (mut s, dir) = session("take-kept-in-its-project");
-        crate::scope::isolate();
-        let (project, other) = (dir.join("project"), dir.join("other"));
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(&other).unwrap();
-        s.path = Some(project.join("song.loopproj").to_str().unwrap().to_string());
-        s.record_audio = true;
-        s.live.armed = true;
-        // The desktop starts the take: nothing is pinned, and no grants come with it.
-        s.set_take_open(true);
-        assert!(s.record_roots.is_empty(), "a desktop take pins nothing");
-        let elsewhere = other.join("b.loopproj");
-        Session::default().execute("file.saveAs", &json!({"path": elsewhere.to_str().unwrap()})).unwrap();
-        // The bridged request opens the other project under grants for its folder only.
-        s.read_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&other), std::slice::from_ref(&other)).unwrap());
-        s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&other), std::slice::from_ref(&other)).unwrap());
-        let opened = s.execute("file.open", &json!({"path": elsewhere.to_str().unwrap()}));
-        assert!(opened.is_err(), "a bridged open is refused while the desktop's take is open: {opened:?}");
-        // The bridge restores the desktop's own grants, which are none.
-        s.read_roots = None;
-        s.write_roots = None;
-        s.commit_take(sine(4800), 0, &Take::default()).unwrap();
-        let sample = s.project.channels.last().unwrap().plugin.sample.clone();
-        assert!(Path::new(&sample).starts_with(project.join("recordings")), "the take is kept beside the project it started in, not the opened one: {sample}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Each confined request's take keeps its own folders: a later request that pins a wider folder does
-    /// not replace the earlier pin. A replacement would accept a recordings folder outside the first
-    /// request's folder; here it is refused, and both sets stay pinned.
-    #[test]
-    fn independent_confined_takes_keep_each_requests_folders() {
-        let (mut s, dir) = session("independent-grants");
-        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        s.record_audio = true;
-        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
-        s.pin_record_roots(std::slice::from_ref(&inside)).unwrap();
-        s.pin_record_roots(std::slice::from_ref(&dir)).unwrap();
-        assert!(s.recordings_dir().is_ok(), "a recordings folder inside both pinned folders is allowed");
-        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
-        assert!(s.recordings_dir().is_err(), "the first request's folder still refuses a take outside it");
-        assert_eq!(s.record_roots, vec![vec![inside.clone()], vec![dir.clone()]], "each request's folders are kept");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A take name that links outside the write roots is skipped like an occupied one: the take is
-    /// kept under the next name and the link's target is not written.
-    #[cfg(unix)]
-    #[test]
-    fn a_take_name_that_links_outside_the_write_roots_is_skipped() {
-        let (mut s, dir) = session("linked-take-name");
-        let elsewhere = std::env::temp_dir().join(format!("loopcraft-linked-take-target-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&elsewhere);
-        std::fs::create_dir_all(&elsewhere).unwrap();
-        let recordings = dir.join("recordings");
-        std::fs::create_dir_all(&recordings).unwrap();
-        std::os::unix::fs::symlink(elsewhere.join("target.wav"), recordings.join("Take 1.wav")).unwrap();
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&dir)).unwrap());
-        let kept = s.keep_wav(&sine(4800), |n| format!("Take {n}.wav")).unwrap();
-        assert!(kept.ends_with("Take 2.wav"), "{kept}");
-        assert!(!elsewhere.join("target.wav").exists(), "nothing is written through the link");
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&elsewhere);
-    }
-
     /// A session whose project is "saved" in its own temporary folder.
-    /// A refused one-click recording during playback that is already running leaves the playhead where the playback
-    /// is: the switch to song mode seeks the start, and the refusal puts that back, playback still running.
-    #[test]
-    fn a_refused_one_click_recording_keeps_a_running_playhead() {
-        let (mut s, dir) = session("refused-one-click-playhead");
-        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
-        s.execute("transport.play", &json!({})).unwrap();
-        s.with_renderer(|r| r.jump(480.0));
-        assert_eq!(s.live.start, 0.0, "the remembered start is still the start");
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        assert!(s.execute("tools.recordAudio", &json!({})).is_err(), "a take outside the write folders is refused");
-        assert_eq!(s.with_renderer(|r| r.pos_ticks()), 480.0, "the running playhead was not rewound to the start");
-        assert!(s.with_renderer(|r| r.playing), "playback that was running keeps running");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A refused command is a failed command: the project, the audio recording and Record are as they
-    /// were before it, even though the command had already begun the take.
-    #[test]
-    fn a_refused_command_leaves_the_project_and_record_as_they_were() {
-        let (mut s, dir) = session("refused-command");
-        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        let project = s.project.clone();
-        let (song, selected) = (s.song_mode, (s.pattern, s.channel, s.insert));
-        let history = s.history();
-        // The playhead is where the agent left it: the switch to Song moves it to the start, and a refusal keeps it.
-        s.execute("transport.seek", &json!({"tick": 480})).unwrap();
-        assert!(s.execute("tools.recordAudio", &json!({})).is_err(), "a take outside the write folders is refused");
-        assert!(!s.record_audio && !s.live.armed, "audio recording and Record are as they were");
-        assert_eq!(s.live.start, 480.0, "the playhead is where it was");
-        assert_eq!(s.with_renderer(|r| r.pos_ticks()), 480.0, "the renderer's position is where it was too");
-        assert_eq!(s.song_mode, song, "the song mode is as it was: one-click recording switches it to Song");
-        assert_eq!((s.pattern, s.channel, s.insert), selected, "the selection is as it was");
-        assert_eq!(s.history(), history, "the undo history is as it was");
-        assert!(!s.with_renderer(|r| r.playing), "playback the command began is stopped");
-        assert!(std::sync::Arc::ptr_eq(&project, &s.project), "the project is as it was");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A confined new-from-template with a take open is refused before it replaces the project: playback keeps running,
-    /// the take stays armed, the project is the same, and the recovery copy is still there. Its own data folder.
-    #[test]
-    fn a_confined_new_from_template_during_an_open_take_is_refused_before_anything_changes() {
-        crate::scope::isolate();
-        let (mut s, dir) = session("template-take");
-        let inside = dir.join("inside");
-        std::fs::create_dir_all(&inside).unwrap();
-        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        s.read_roots = Some(Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap());
-        s.execute("transport.play", &json!({})).unwrap();
-        s.execute("transport.record", &json!({"on": true, "play": false})).unwrap();
-        assert!(s.live.armed, "the take is armed");
-        s.execute("transport.tempo", &json!({"bpm": 99})).unwrap();
-        s.autosave().unwrap();
-        assert!(s.copy.is_some() && crate::autosave::recovery().is_some(), "the recovery copy exists before the refusal");
-        let project = s.project.clone();
-        assert!(s.execute("file.newFromTemplate", &json!({})).is_err(), "a take that is open is not replaced");
-        assert!(s.with_renderer(|r| r.playing), "playback keeps running");
-        assert!(s.live.armed, "the take stays armed");
-        assert!(std::sync::Arc::ptr_eq(&project, &s.project), "the project is the same");
-        assert!(s.copy.is_some() && crate::autosave::recovery().is_some(), "the recovery copy is still there");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A take refused after it ran keeps the selection and the counters the command found: the grouped tracks, the
-    /// pattern picks, and the mixer and script counters are as they were before it.
-    #[test]
-    fn a_refused_take_keeps_the_selection_and_its_counters() {
-        let (mut s, dir) = session("refused-take-selection");
-        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        s.together = vec![1, 2];
-        s.view.arrange.pattern_picks = Some(vec![0, 1]);
-        let (edits, stepped) = (s.mixer_edits(), s.scripts.stepped);
-        assert!(s.execute("tools.recordAudio", &json!({})).is_err(), "a take outside the write folders is refused");
-        assert_eq!((s.together.clone(), s.view.arrange.pattern_picks.clone()), (vec![1, 2], Some(vec![0, 1])), "the selection is kept");
-        assert_eq!((s.mixer_edits(), s.scripts.stepped), (edits, stepped), "the counters are kept");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Plays on a block at a time, as the desktop's frames do, until the song passes a record marker; true once it has.
-    fn play_past_record(s: &mut Session) -> bool {
-        let mut block = vec![0.0_f32; 512];
-        for _ in 0..20_000 {
-            s.with_renderer(|r| r.render(&mut block));
-            if s.with_renderer(|r| r.take_record()) {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// A song that plays past a record marker in song mode, with the folders of the first confined request on it.
-    fn marker_song(name: &str) -> (Session, PathBuf, PathBuf, PathBuf) {
-        let (mut s, dir) = session(name);
-        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
-        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
-        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
-        s.execute("transport.play", &json!({})).unwrap();
-        s.record_audio = true;
-        (s, dir, inside, outside)
-    }
-
-    /// A seek under narrow folders, then a browser search under wide ones: the search changes what playback can reach
-    /// not at all, so the take the record marker starts is pinned to the narrow folders the seek was given.
-    #[test]
-    fn a_browser_search_under_wider_folders_does_not_widen_the_grants_a_seek_set() {
-        let (mut s, dir, inside, outside) = marker_song("grants-search-wide");
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        s.execute("transport.seek", &json!({"tick": 200})).unwrap();
-        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the seek grants the narrow folder");
-        s.write_roots = Some(Roots::new(&[], &[inside.clone(), outside.clone()]).unwrap());
-        s.execute("browser.search", &json!({"query": "pattern"})).unwrap();
-        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the search widens nothing");
-        // The bridge restores the desktop's grants, which are none: the song passes the record marker and the take is refused.
-        s.write_roots = None;
-        assert!(play_past_record(&mut s), "the song passes the record marker");
-        assert!(
-            s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).is_err(),
-            "the take is pinned to the narrow folders, which do not cover the project folder"
-        );
-        assert!(!s.live.armed, "the refused take does not arm Record");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The reverse: a browser search under wide folders first changes no grant, then a seek under narrow folders grants
-    /// the narrow folder, and a later seek under wide folders keeps only the narrow one.
-    #[test]
-    fn a_seek_after_a_wide_search_grants_the_narrow_folder_and_a_wider_seek_keeps_it() {
-        let (mut s, dir, inside, outside) = marker_song("grants-search-first");
-        s.write_roots = Some(Roots::new(&[], &[inside.clone(), outside.clone()]).unwrap());
-        s.execute("browser.search", &json!({"query": "pattern"})).unwrap();
-        assert_eq!(s.playback_grants, None, "a search that changes nothing grants nothing");
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        s.execute("transport.seek", &json!({"tick": 200})).unwrap();
-        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the seek grants the narrow folder");
-        s.write_roots = Some(Roots::new(&[], &[inside.clone(), outside.clone()]).unwrap());
-        s.execute("transport.seek", &json!({"tick": 300})).unwrap();
-        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "a wider seek in the same playback keeps the narrow folder");
-        s.write_roots = None;
-        assert!(play_past_record(&mut s), "the song passes the record marker");
-        assert!(
-            s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).is_err(),
-            "the take is pinned to the narrow folder, which does not cover the project folder"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A marker arm of Record while no audio is recorded (MIDI or automation) is neither pinned to the remembered folders nor
-    /// refused by them: no take writes audio.
-    #[test]
-    fn a_marker_arm_without_audio_recording_is_not_pinned_or_refused() {
-        let (mut s, dir, inside, _) = marker_song("marker-arm-midi");
-        s.record_audio = false;
-        s.playback_grants = Some(Vec::new());
-        s.write_roots = None;
-        let armed = s.execute("transport.record", &json!({"on": true, "play": false, "marker": true}));
-        assert!(armed.is_ok(), "a MIDI marker arm is not refused: {armed:?}");
-        assert!(s.live.armed, "Record is armed");
-        assert!(s.record_roots.is_empty(), "the arm pins no folder: {:?} (inside: {inside:?})", s.record_roots);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Each entry point that replaces the project is refused, and leaves the project it had, while a confined take is open.
-    /// The one guard is in `replace_project`. The MIDI import is asserted only to fail with the project unchanged: a file
-    /// that is not a MIDI file fails before any replacement, so this does not show the import reached the guard.
-    #[test]
-    fn a_confined_replacement_through_each_entry_point_is_refused_while_a_take_is_open() {
-        let (mut s, dir) = session("replace-refused");
-        let inside = dir.join("inside");
-        std::fs::create_dir_all(&inside).unwrap();
-        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
-        s.read_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&inside), std::slice::from_ref(&inside)).unwrap());
-        s.write_roots = Some(craft_mcp::roots::Roots::required(std::slice::from_ref(&inside), std::slice::from_ref(&inside)).unwrap());
-        s.set_take_open(true);
-        let before = s.project.clone();
-        // A real one-note file: the import reaches the replacement, which is what is refused.
-        let one_note = inside.join("one-note.mid");
-        std::fs::write(&one_note, one_note_midi()).unwrap();
-        let entries = [
-            ("file.openDemo.afterHours", json!({})),
-            ("file.newFromTemplate", json!({"template": "basic"})),
-            ("file.new", json!({})),
-            ("file.importMidi", json!({"path": one_note.to_str().unwrap(), "mode": "newProject"})),
-        ];
-        for (id, params) in entries {
-            let result = s.execute(id, &params);
-            assert!(result.is_err(), "{id} is refused while a take is open: {result:?}");
-            assert!(std::sync::Arc::ptr_eq(&s.project, &before), "{id} leaves the project it had");
-        }
-        assert!(s.take_open, "the refusals leave the take open");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A format 0 MIDI file of one channel with one note, a quarter note long.
-    fn one_note_midi() -> Vec<u8> {
-        // Note on at 0, note off after 96 ticks, end of track.
-        let track: [u8; 12] = [0x00, 0x90, 0x3C, 0x64, 0x60, 0x80, 0x3C, 0x00, 0x00, 0xFF, 0x2F, 0x00];
-        let mut out = b"MThd".to_vec();
-        out.extend([0, 0, 0, 6, 0, 0, 0, 1, 0, 96]);
-        out.extend(b"MTrk");
-        out.extend([0, 0, 0, 12]);
-        out.extend(track);
-        out
-    }
-
-    /// A take starts a new playback from where the song was: a command that starts playback takes its folders fresh, so
-    /// the narrow folders of an earlier playback do not narrow the new one.
-    #[test]
-    fn a_command_that_starts_playback_takes_its_folders_fresh_not_from_an_earlier_playback() {
-        let (mut s, dir, inside, outside) = marker_song("grants-fresh-start");
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        s.execute("transport.seek", &json!({"tick": 200})).unwrap();
-        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the earlier playback grants the narrow folder");
-        // A confined stop ends that playback, so the grants it gave go with it.
-        s.execute("transport.stop", &json!({})).unwrap();
-        assert_eq!(s.playback_grants, None, "a stop forgets the grants of the playback it ended");
-        // A new playback under wider folders takes both: the earlier narrow set does not narrow it.
-        s.write_roots = Some(Roots::new(&[], &[inside.clone(), outside.clone()]).unwrap());
-        s.execute("transport.play", &json!({})).unwrap();
-        let mut granted = s.playback_grants.clone().unwrap_or_default();
-        granted.sort();
-        let mut both = vec![inside.canonicalize().unwrap(), outside.canonicalize().unwrap()];
-        both.sort();
-        assert_eq!(granted, both, "a command that starts playback takes its own folders");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Renders until playback stops by itself: a stop or pause marker, or the end of the song.
-    fn render_until_stopped(s: &mut Session) {
-        let mut block = vec![0.0_f32; 512];
-        for _ in 0..20_000 {
-            s.with_renderer(|r| r.render(&mut block));
-            if !s.with_renderer(|r| r.playing) {
-                return;
-            }
-        }
-    }
-
-    /// A song with a record marker ahead, armed as MIDI only: the arm keeps the folders a confined seek gave playback.
-    /// The project sits outside those folders, so enabling audio is refused: its recordings folder is not covered.
-    fn midi_armed_song(name: &str) -> (Session, PathBuf, PathBuf, PathBuf) {
-        let (mut s, dir, inside, outside) = marker_song(name);
-        s.record_audio = false;
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        s.execute("transport.seek", &json!({"tick": 200})).unwrap();
-        s.write_roots = None;
-        assert!(play_past_record(&mut s), "the song passes the record marker");
-        s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).unwrap();
-        assert_eq!(s.marker_grants, Some(vec![inside.canonicalize().unwrap()]), "the MIDI arm keeps the folders the seek gave");
-        (s, dir, inside, outside)
-    }
-
-    /// A refused audio enable keeps the marker's folders, so a retry with wider roots still pins only the marker's folder.
-    #[test]
-    fn a_refused_audio_enable_keeps_the_marker_folders_for_a_wider_retry() {
-        let (mut s, dir, inside, outside) = midi_armed_song("marker-refused-wider");
-        assert!(s.execute("options.recordAudio", &json!({"on": true})).is_err(), "enabling audio beside a project outside the folders is refused");
-        assert!(!s.record_audio, "the refusal turns audio back off");
-        assert_eq!(s.marker_grants, Some(vec![inside.canonicalize().unwrap()]), "the refusal keeps the folders for the next request");
-        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
-        s.write_roots = Some(Roots::new(&[], &[inside.clone(), outside.clone()]).unwrap());
-        s.execute("options.recordAudio", &json!({"on": true})).unwrap();
-        let pinned = s.record_roots.concat();
-        assert!(pinned.contains(&inside.canonicalize().unwrap()), "the wider retry pins the marker's folder");
-        assert!(!pinned.contains(&outside.canonicalize().unwrap()), "the wider retry does not pin the folder it was widened to");
-        assert_eq!(s.marker_grants, None, "a pinned take holds its folders");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A refused audio enable keeps the marker's folders, so a retry from the desktop still pins only the marker's folder.
-    #[test]
-    fn a_refused_audio_enable_keeps_the_marker_folders_for_a_desktop_retry() {
-        let (mut s, dir, inside, outside) = midi_armed_song("marker-refused-desktop");
-        assert!(s.execute("options.recordAudio", &json!({"on": true})).is_err(), "enabling audio beside a project outside the folders is refused");
-        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
-        s.execute("options.recordAudio", &json!({"on": true})).unwrap();
-        let pinned = s.record_roots.concat();
-        assert!(pinned.contains(&inside.canonicalize().unwrap()), "the desktop retry pins the marker's folder");
-        assert!(!pinned.contains(&outside.canonicalize().unwrap()), "the desktop retry pins no other folder");
-        assert_eq!(s.marker_grants, None, "a pinned take holds its folders");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A confined quantised seek queues a jump past a stop marker. A pause before the jump's line keeps that queue and the
-    /// seek's folders; an unconfined resume keeps them too; the record marker the song then reaches pins its take to them.
-    #[test]
-    fn a_pause_before_a_queued_jump_keeps_the_seek_folders_until_the_record_marker_is_reached() {
-        let (mut s, dir) = session("pause-before-jump");
-        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
-        s.record_audio = true;
-        s.execute("playlist.quantizeJumps", &json!({"value": "bar"})).unwrap();
-        s.execute("marker.add", &json!({"kind": "pause", "tick": 200})).unwrap();
-        s.execute("marker.add", &json!({"kind": "record", "tick": 700})).unwrap();
-        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
-        s.execute("transport.seek", &json!({"tick": 100})).unwrap();
-        s.execute("transport.play", &json!({})).unwrap();
-        let folders = Some(vec![inside.canonicalize().unwrap()]);
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        s.execute("transport.seek", &json!({"tick": 600})).unwrap();
-        assert_eq!(s.with_renderer(|r| r.jump_target()).map(|j| j.1), Some(600.0), "the confined seek queues a jump to tick 600");
-        assert_eq!(s.playback_grants, folders, "the confined seek grants its folder");
-        s.write_roots = None;
-        render_until_stopped(&mut s);
-        assert!(!s.with_renderer(|r| r.playing), "the pause marker stops playback before the jump's line");
-        assert_eq!(s.with_renderer(|r| r.jump_target()).map(|j| j.1), Some(600.0), "the pause keeps the queued jump");
-        assert_eq!(s.playback_grants, folders, "the pause keeps the folders");
-        s.execute("transport.play", &json!({})).unwrap();
-        assert_eq!(s.playback_grants, folders, "an unconfined resume does not discard them");
-        assert!(play_past_record(&mut s), "the song reaches the record marker past the jump");
-        s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).unwrap();
-        let pinned = s.record_roots.concat();
-        assert!(pinned.contains(&inside.canonicalize().unwrap()), "the take is pinned to the seek's folder");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A passed record flag that no caller has taken keeps a confined seek's folders across a stop, whatever the command
-    /// that runs; only once the desktop has taken the flag, with playback idle, do they go.
-    #[test]
-    fn a_passed_record_flag_keeps_the_seek_folders_across_a_stop_until_the_desktop_takes_it() {
-        let (mut s, dir) = session("record-then-stop");
-        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
-        s.record_audio = true;
-        s.execute("marker.add", &json!({"kind": "record", "tick": 300})).unwrap();
-        s.execute("marker.add", &json!({"kind": "stop", "tick": 400})).unwrap();
-        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
-        s.execute("transport.play", &json!({})).unwrap();
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        s.execute("transport.seek", &json!({"tick": 100})).unwrap();
-        let folders = Some(vec![inside.canonicalize().unwrap()]);
-        assert_eq!(s.playback_grants, folders, "the confined seek grants its folder");
-        s.write_roots = None;
-        render_until_stopped(&mut s);
-        assert!(!s.with_renderer(|r| r.playing), "the stop marker stops playback");
-        assert!(s.with_renderer(|r| r.record_pending()), "the record marker was passed and no caller has taken it");
-        s.execute("mixer.set", &json!({"insert": 1, "volume": 0.3})).unwrap();
-        assert_eq!(s.playback_grants, folders, "an unrelated command with a flag pending keeps the folders");
-        s.with_renderer(|r| r.take_record());
-        s.execute("mixer.set", &json!({"insert": 1, "volume": 0.4})).unwrap();
-        assert_eq!(s.playback_grants, None, "once the flag is taken and playback is idle, the folders go");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A confined edit that runs the song past a record marker changes what playback reaches, so the take that marker
-    /// starts keeps the edit's folders. A mixer level in the same playback changes nothing.
-    #[test]
-    fn a_song_end_extended_past_a_record_marker_pins_its_folders_and_a_mixer_level_does_not() {
-        let (mut s, dir) = session("song-end-reach");
-        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
-        s.record_audio = true;
-        s.execute("playlist.addClip", &json!({"start": 0, "len": 240})).unwrap();
-        s.execute("marker.add", &json!({"kind": "record", "tick": 480})).unwrap();
-        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
-        s.execute("transport.play", &json!({})).unwrap();
-        assert_eq!(s.playback_grants, None, "an unconfined play keeps no folders");
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        s.execute("mixer.set", &json!({"insert": 1, "volume": 0.3})).unwrap();
-        assert_eq!(s.playback_grants, None, "a mixer level changes nothing playback reaches");
-        s.execute("playlist.addClip", &json!({"start": 240, "len": 720})).unwrap();
-        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the clip that runs the song past the record marker keeps the folders");
-        s.write_roots = None;
-        assert!(play_past_record(&mut s), "the extended song reaches the record marker");
-        s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).unwrap();
-        assert!(s.record_roots.concat().contains(&inside.canonicalize().unwrap()), "the take the marker starts is pinned to the edit's folder");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Covered paths intersect: a held parent and a granted subfolder keep the subfolder, in either order.
-    #[test]
-    fn a_grant_intersects_by_covered_paths_so_a_subfolder_survives_a_wider_parent() {
-        let parent = PathBuf::from("/loopcraft-grant/a");
-        let child = PathBuf::from("/loopcraft-grant/a/b");
-        assert_eq!(crate::overlap(std::slice::from_ref(&parent), std::slice::from_ref(&child)), vec![child.clone()]);
-        assert_eq!(crate::overlap(std::slice::from_ref(&child), std::slice::from_ref(&parent)), vec![child]);
-    }
-
-    /// A marker arm with audio off pins nothing and keeps the folders it was armed under; enabling audio later, from an
-    /// unconfined desktop request, pins them.
-    #[test]
-    fn a_marker_arm_with_audio_off_keeps_its_folders_until_audio_is_enabled() {
-        let (mut s, dir, inside, _outside) = marker_song("marker-midi-then-audio");
-        // The project lives in the kept folder, so the take's recordings folder is one the arm's pin covers.
-        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_string());
-        s.record_audio = false;
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        s.execute("transport.seek", &json!({"tick": 200})).unwrap();
-        s.write_roots = None;
-        assert!(play_past_record(&mut s), "the song passes the record marker");
-        // The desktop takes the record flag and arms from it (ui-egui `update`).
-        s.execute("transport.record", &json!({"on": true, "play": false, "marker": true})).unwrap();
-        assert!(s.record_roots.is_empty(), "no audio is recorded, so nothing is pinned");
-        assert_eq!(s.marker_grants, Some(vec![inside.canonicalize().unwrap()]), "the arm keeps the folders it was given");
-        s.execute("options.recordAudio", &json!({"on": true})).unwrap();
-        assert!(s.record_roots.concat().contains(&inside.canonicalize().unwrap()), "enabling audio pins the kept folders");
-        assert_eq!(s.marker_grants, None, "a pinned take holds its folders, nothing is kept twice");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// With jumps quantised to bars, a desktop seek during song playback queues a jump to the next bar line. A confined seek
-    /// that lands past a stop marker replaces that queued target, and the playback that takes the jump keeps its folders.
-    #[test]
-    fn a_confined_seek_past_a_stop_redirects_a_queued_jump_and_keeps_its_folders() {
-        let (mut s, dir) = session("jump-redirect");
-        let (inside, outside) = (dir.join("inside"), dir.join("outside"));
-        std::fs::create_dir_all(&inside).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        s.path = Some(outside.join("song.loopproj").to_str().unwrap().to_string());
-        s.execute("playlist.quantizeJumps", &json!({"value": "bar"})).unwrap();
-        s.execute("marker.add", &json!({"kind": "stop", "tick": 480})).unwrap();
-        s.execute("transport.mode", &json!({"mode": "song"})).unwrap();
-        s.execute("transport.seek", &json!({"tick": 100})).unwrap();
-        s.execute("transport.play", &json!({})).unwrap();
-        s.execute("transport.seek", &json!({"tick": 0})).unwrap();
-        let queued = s.with_renderer(|r| r.jump_target());
-        assert!(queued.is_some_and(|(line, _)| line > 100.0), "the desktop seek queues a jump to the next bar line: {queued:?}");
-        assert_eq!(queued.map(|j| j.1), Some(0.0), "the queued jump lands on tick 0");
-        assert_eq!(s.playback_grants, None, "an unconfined seek during playback keeps no folders");
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        s.execute("transport.seek", &json!({"tick": 600})).unwrap();
-        assert_eq!(s.with_renderer(|r| r.jump_target()).map(|j| j.1), Some(600.0), "the confined seek past the stop replaces the queued target");
-        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the redirect changed what playback reaches, so its folders are kept");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A clip that a confined edit makes run past a record marker changes what playback reaches, so the take the marker
-    /// starts keeps the folders of that edit.
-    #[test]
-    fn a_confined_clip_that_runs_past_a_record_marker_keeps_its_folders() {
-        let (mut s, dir, inside, _outside) = marker_song("clip-past-record");
-        assert_eq!(s.playback_grants, None, "the unconfined play keeps no folders");
-        s.write_roots = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
-        s.execute("playlist.addClip", &json!({"start": 0, "len": 960})).unwrap();
-        assert_eq!(s.playback_grants, Some(vec![inside.canonicalize().unwrap()]), "the clip past the record marker changed reach, so its folders are kept");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     fn session(name: &str) -> (Session, PathBuf) {
         let dir = std::env::temp_dir().join(format!("loopcraft-recording-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2393,6 +1416,27 @@ mod tests {
             assert!(s.execute("playlist.track", &bad).is_err(), "{bad}");
         }
         assert_eq!(*s.project, *before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Windows that quit together all write their files at once, into one folder.
+    #[test]
+    fn files_written_at_the_same_time_never_share_a_name() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-same-time-{}", std::process::id()));
+        let start = std::sync::Barrier::new(8);
+        let write = &|window: u8| {
+            start.wait();
+            let write = |_| Session::keep_bytes_in(&dir, &[window; 4096], |n| format!("pad edit {n}.wav")).unwrap();
+            (window, (0..50).map(write).collect::<Vec<_>>())
+        };
+        let written: Vec<_> = std::thread::scope(|s| {
+            let windows: Vec<_> = (0..8).map(|window| s.spawn(move || write(window))).collect();
+            windows.into_iter().map(|window| window.join().unwrap()).collect()
+        });
+        for (window, paths) in &written {
+            assert!(paths.iter().all(|path| std::fs::read(path).unwrap() == [*window; 4096]), "window {window} has its own audio");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 400);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
