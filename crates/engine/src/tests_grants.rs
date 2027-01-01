@@ -7,7 +7,7 @@ use craft_mcp::roots::Roots;
 use loopcraft_dsp::AudioBuffer;
 use serde_json::{Value, json};
 
-use crate::{Session, autosave};
+use crate::{Reach, Session, autosave};
 
 /// Every file in `dir`, with what is in it.
 fn contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
