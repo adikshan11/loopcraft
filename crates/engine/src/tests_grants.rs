@@ -1239,6 +1239,8 @@ fn a_confined_command_that_changes_what_playback_reaches_narrows_the_take() {
     s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
     run(&mut s, "options.recordAudio", json!({"on": true}));
     s.hold_to(None);
+    // The record marker arms the take that the song plays into; the take keeps the narrowed folders.
+    s.record_at_marker().unwrap();
     let refused = s.take_file().is_err_and(|e| e.to_string().contains("outside the write root"));
     assert!(refused, "the take is held to what both commands covered");
     std::fs::remove_dir_all(&dir).unwrap();
