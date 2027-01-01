@@ -114,7 +114,7 @@ fn an_installed_plugin_is_loaded_for_an_agent_only_from_the_read_roots() {
 
     // Left out of the project that the agent opens, for whoever acts next, until the user opens it.
     let row = Session::default().project.channels.len() + 1;
-    let next: [(&str, Value); 9] = [
+    let next: [(&str, Value); 10] = [
         ("transport.tempo", json!({"bpm": 99})),
         ("channel.clone", json!({"channel": row})),
         ("channel.remove", json!({"channel": row})),
@@ -123,6 +123,7 @@ fn an_installed_plugin_is_loaded_for_an_agent_only_from_the_read_roots() {
         ("mixer.pasteEffect", json!({"insert": 2})),
         ("mixer.addEffect", json!({"insert": 1, "kind": "delay"})),
         ("edit.undo", json!({})),
+        ("edit.redo", json!({})),
         ("file.export", json!({"path": folders.read.join("song.wav")})),
     ];
     for held in [true, false] {
@@ -166,6 +167,7 @@ fn an_installed_plugin_is_loaded_for_an_agent_only_from_the_read_roots() {
     nothing_loads_it_again(&folders, &song);
     a_bundle_is_loaded_with_the_file_inside_it(&folders);
     only_the_user_looks_for_plugins(&folders);
+    a_render_names_a_left_out_instrument_that_held_notes(&folders);
     std::fs::remove_dir_all(&folders.dir).unwrap();
 }
 
@@ -394,4 +396,25 @@ fn only_the_user_looks_for_plugins(folders: &Folders) {
         run(&mut s, "plugin.rescan", json!({}));
         assert_eq!(looks(), [[inside]], "{command}");
     }
+}
+
+/// A render of an agent's project names the instrument it left out where that instrument held notes: the export is not
+/// silent about it, and the instrument is not loaded for it.
+fn a_render_names_a_left_out_instrument_that_held_notes(folders: &Folders) {
+    hosting::set_installed([&folders.near, &folders.far].into_iter().flat_map(|file| [found(file, true), found(file, false)]).collect());
+    let mut user = Session::default();
+    (0..4).for_each(|plugin| _ = run(&mut user, "plugin.addInstalled", json!({"plugin": plugin, "insert": 1})));
+    let row = Session::default().project.channels.len() + 1;
+    assert_eq!(Path::new(&user.project.channels[row].plugin.hosted.as_ref().unwrap().path), folders.far.as_path());
+    run(&mut user, "note.add", json!({"channel": row, "key": 60, "start": 0, "len": 96}));
+    let song = folders.read.join("noted.loopproj");
+    run(&mut user, "file.save", json!({"path": song}));
+
+    let mut s = Session::default();
+    s.hold_to(folders.agent());
+    run(&mut s, "file.open", json!({"path": song}));
+    let out = run(&mut s, "file.export", json!({"path": folders.read.join("noted.wav"), "mode": "pattern"}));
+    let named = out["warnings"].as_array().is_some_and(|warnings| warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains(LEFT_OUT))));
+    assert!(named, "the render names the instrument it left out: {out}");
+    assert_eq!(loads(&s, &folders.far), 0, "the left-out instrument is not loaded for the render");
 }

@@ -1095,12 +1095,11 @@ impl Session {
         Ok(true)
     }
 
-    /// Replaces the project (new, open): clears history and stops playback. Returns what had to be
-    /// repaired in it and which of its samples did not load. An error, before anything changes, in
-    /// a script whose failure would load a plugin of the open project again that it may not.
-    pub(crate) fn replace_project(&mut self, mut project: Project, path: Option<String>) -> Result<Vec<String>> {
-        // Before anything changes: a take that is open or armed is committed to the project it started in, so a confined
-        // request may not replace that project (a take the user keeps would go into another one).
+    /// Whether the open project may be replaced now: the refusals [`Session::replace_project`] makes before it changes
+    /// anything. A caller that reads or keeps something for the new project asks first.
+    pub(crate) fn may_replace(&self) -> Result<()> {
+        // A take that is open or armed is committed to the project it started in, so a confined request may not replace
+        // that project (a take the user keeps would go into another one).
         if self.grants.is_some() && (self.take_open || self.live.armed) {
             return Err(Error::Io(
                 "a take is open or armed, and it is committed to the project it started in: another project cannot be opened, created or recovered from a confined request until it ends".into(),
@@ -1109,6 +1108,14 @@ impl Session {
         if !self.scripts.bases.is_empty() {
             self.may_load(self.project.plugins())?;
         }
+        Ok(())
+    }
+
+    /// Replaces the project (new, open): clears history and stops playback. Returns what had to be
+    /// repaired in it and which of its samples did not load. An error, before anything changes, in
+    /// a script whose failure would load a plugin of the open project again that it may not.
+    pub(crate) fn replace_project(&mut self, mut project: Project, path: Option<String>) -> Result<Vec<String>> {
+        self.may_replace()?;
         // Whatever the project came from, it is held to what the commands keep true of it.
         let mut warnings = project.sanitise();
         autoedit::restore_placement_modes(&mut project);

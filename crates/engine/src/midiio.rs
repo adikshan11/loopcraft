@@ -1800,6 +1800,10 @@ fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
     }
     let merged = parts.iter_mut().map(|part| part.settle(&feeds)).sum();
     r.lost("controller changes of MIDI channels merged into a channel that follows another's", merged);
+    // A new project replaces the open one, which a take or a script may refuse: that comes before the font is read or kept.
+    if o.mode == Mode::NewProject {
+        s.may_replace()?;
+    }
     let font = font(s, &o.soundfont)?;
     let file = Source { smf: &smf, name: &name, font: font.as_deref() };
     let made = if o.mode == Mode::NewProject {

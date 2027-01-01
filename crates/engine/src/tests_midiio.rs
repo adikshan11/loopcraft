@@ -3339,3 +3339,18 @@ fn agreeing_oversized_shared_channel_curves_still_fail_event_limit() {
     assert_eq!(std::fs::read(&path).unwrap(), b"existing");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A new project that a take refuses keeps no SoundFont: the refusal comes before the font is read or kept.
+#[test]
+fn a_new_project_refused_by_a_take_keeps_no_soundfont() {
+    let dir = folder("refused-font");
+    let path = saved(&dir, "song.mid", &song());
+    let font = dir.join("missing.sf2").to_str().unwrap().to_owned();
+    let mut s = Session::default();
+    s.hold_to(Some(craft_mcp::roots::Roots::new(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap()));
+    s.set_take_open(true);
+    let why = s.execute("file.importMidi", &json!({"path": path, "mode": "newProject", "soundfont": font})).unwrap_err().to_string();
+    assert!(why.contains("a take is open"), "the take refuses before the font is read: {why}");
+    assert!(s.soundfont(&font).is_none(), "a refused import keeps no font");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
