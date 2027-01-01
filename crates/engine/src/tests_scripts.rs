@@ -380,6 +380,7 @@ fn the_manual_examples_run() {
     let _ = std::fs::remove_dir_all(folder);
 }
 
+/// A script's edit after a hand drag with the same key starts its own undo step.
 #[test]
 fn a_script_that_undoes_starts_new_steps_after_an_earlier_drag() {
     // A drag made by hand before the script does not swallow the script's edit with the same key.

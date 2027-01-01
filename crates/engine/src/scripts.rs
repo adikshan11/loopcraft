@@ -483,6 +483,8 @@ fn source(s: &Session, p: &Value) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| Error::Io(format!("{shown}: not a text file")))
 }
 
+/// Runs the script that `p` names (its text, a file, or a saved name). All or nothing: when a line fails, the project,
+/// its file, history, sample files, track armed state and queued jump go back to what they were before the script ran.
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let text = source(s, p)?;
     let typed = flag(p, "typed")? == Some(true);
