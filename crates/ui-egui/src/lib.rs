@@ -5974,13 +5974,22 @@ mod take_pins {
     /// flag behind (pins the answer to the loop-record question: rollover does not assign the take).
     #[test]
     fn only_set_take_assigns_the_take() {
-        for (name, source) in [("lib.rs", include_str!("lib.rs")), ("recording.rs", include_str!("recording.rs"))] {
+        let (assign, take, approved) = (concat!("self.take", " = "), concat!("self.take", ".take()"), concat!("self.take", " = take;"));
+        let lib = include_str!("lib.rs");
+        let lines: Vec<&str> = lib.lines().collect();
+        // `set_take` is the method at the impl's indentation: its body runs to the next line that closes it.
+        let start = lines.iter().position(|l| l.trim_start().starts_with("fn set_take(")).expect("set_take is in lib.rs");
+        let end = start + lines[start + 1..].iter().position(|l| l.starts_with("    }")).expect("set_take closes") + 1;
+        // The one approved assignment is the exact line, and it sits inside `set_take`, in lib.rs only.
+        let approved_at: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.trim() == approved).map(|(i, _)| i).collect();
+        assert_eq!(approved_at.len(), 1, "the approved assignment must appear exactly once in lib.rs");
+        assert!(approved_at[0] > start && approved_at[0] < end, "the approved assignment must be inside set_take");
+        for (name, source) in [("lib.rs", lib), ("recording.rs", include_str!("recording.rs"))] {
             for (line_no, line) in source.lines().enumerate() {
                 let code = line.trim();
-                if code.starts_with("//") || code == concat!("self.take", " = take;") {
+                if code.starts_with("//") || (name == "lib.rs" && line_no == approved_at[0]) {
                     continue;
                 }
-                let (assign, take) = (concat!("self.take", " = "), concat!("self.take", ".take()"));
                 assert!(!code.contains(assign) && !code.contains(take), "{name}:{} assigns the take outside set_take: {code}", line_no + 1);
             }
         }
