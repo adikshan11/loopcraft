@@ -478,7 +478,10 @@ fn a_channel_state_is_held_to_its_plugin_folder_state_folder_and_loader_file(fol
     s.hold_to(Some(Roots::new(&both, &both).unwrap()));
     run(&mut s, "channel.loadState", json!({"channel": 0, "path": &from_extra}));
     assert!(loads(&s, near) > 0, "the plugin in a granted folder loads from a state in another granted folder");
-    assert_eq!(s.project.channels[0].plugin.hosted.as_ref().unwrap().uid, near_uid.as_u64().unwrap(), "the copy's identity is adopted");
+    // A loaded channel plays a copy of its own: the state's uid is dropped and the project gives it a new one (see
+    // `prune`), while the plugin it names is the one in the granted folder.
+    let adopted = s.project.channels[0].plugin.hosted.as_ref().unwrap();
+    assert!(Path::new(&adopted.path) == near && adopted.uid != 0, "the channel plays the plugin in the granted folder as a copy with a uid of its own");
 
     // A bundle whose loader file is a link out of the read roots is refused.
     a_bundle_whose_loader_file_is_a_link_out_of_the_roots_is_refused(folders, far);
