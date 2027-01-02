@@ -98,11 +98,46 @@ fn clears(id: &str, key: &str) -> bool {
     id == "mixer.effect" && key == "sample"
 }
 
+/// The top-level file parameters (of [`PATHS`]) that command `id` takes. A command not listed takes none: one that carries
+/// any of them is refused. The list is the inventory the checks hold each command to; `plugin.addInstalled` takes none, since
+/// its `plugin` selector names an installed entry (see [`check`]).
+fn takes(id: &str) -> &'static [&'static str] {
+    match id {
+        "file.importMidi" | "view.midiImport" => &["path", "soundfont"],
+        "channel.add" | "mixer.effect" => &["sample"],
+        "audio.batch" => &["folder", "out"],
+        id if id.starts_with("file.export") => &["path", "out"],
+        "file.open"
+        | "file.openZip"
+        | "file.save"
+        | "file.saveAs"
+        | "file.importSample"
+        | "file.midiInfo"
+        | "record.import"
+        | "browser.addFolder"
+        | "browser.removeFolder"
+        | "browser.list"
+        | "browser.preview"
+        | "channel.sample"
+        | "channel.loadState"
+        | "mixer.loadState"
+        | "pads.load"
+        | "pads.fromFolder"
+        | "script.check"
+        | "ui.screenshot"
+        | "channel.saveState"
+        | "mixer.saveState" => &["path"],
+        _ => &[],
+    }
+}
+
 /// Whether an agent held to `roots` may run command `id` with `params`.
 pub fn check(roots: &Roots, id: &str, params: &Value) -> Result<(), String> {
-    // These commands match a stored name or index and never open a file, so their keys are not paths.
-    if matches!(id, "browser.removeFolder" | "plugin.addInstalled") {
-        return Ok(());
+    let listed_keys = takes(id);
+    for (key, _) in PATHS {
+        if !listed_keys.contains(&key) && !params[key].is_null() {
+            return Err(format!("{id} takes no '{key}' file here"));
+        }
     }
     let write =
         id.starts_with("file.export") || matches!(id, "file.save" | "file.saveAs" | "ui.screenshot" | "preset.save" | "channel.saveState" | "mixer.saveState");
@@ -134,7 +169,15 @@ pub fn check(roots: &Roots, id: &str, params: &Value) -> Result<(), String> {
             roots.check(Path::new(path), access).map_err(|e| e.to_string())?;
         }
     }
-    if let Some(file) = unchecked_file_key(params, true) {
+    // A stored plugin is selected by its format, path and id, and that path names an installed entry, not a file (`plugin.addInstalled`
+    // matches it against the installed list). Any other nested key is refused, whatever the command.
+    let mut scanned = params.clone();
+    if id == "plugin.addInstalled"
+        && let Some(named) = scanned.get_mut("plugin").and_then(Value::as_object_mut)
+    {
+        named.remove("path");
+    }
+    if let Some(file) = unchecked_file_key(&scanned, true) {
         return Err(format!("{id} may not take '{file}' here: a file key is checked only at the top level, where the command takes it"));
     }
     Ok(())
@@ -160,8 +203,33 @@ mod tests {
         assert!(check(&roots, "transport.tempo", &json!({"bpm": 99, "items": [{"folder": "/etc"}]})).is_err(), "a key inside a list");
         assert!(check(&roots, "mixer.effect", &json!({"insert": 1, "slot": 0, "sample": ""})).is_ok(), "an empty sample clears an impulse response");
         assert!(check(&roots, "browser.search", &json!({"query": "kick", "limit": 5})).is_ok(), "a search takes no path");
-        assert!(check(&roots, "plugin.addInstalled", &json!({"plugin": 2, "path": "stored name"})).is_ok(), "a stored name is not a path");
-        assert!(check(&roots, "browser.removeFolder", &json!({"path": "stored name"})).is_ok(), "a removed folder is matched by its stored name");
+        assert!(check(&roots, "plugin.addInstalled", &json!({"plugin": 2, "path": "stored name"})).is_err(), "a top-level path is not the selector");
+        assert!(
+            check(&roots, "plugin.addInstalled", &json!({"plugin": {"format": "vst3", "path": "stored name", "id": "x"}})).is_ok(),
+            "a stored plugin's path is matched, not opened"
+        );
+        assert!(check(&roots, "browser.removeFolder", &json!({"path": "/etc"})).is_err(), "a folder outside the roots is refused");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Each command takes only the file parameters it is listed with, at the top level; a nested file key is refused for every command.
+    #[test]
+    fn each_command_takes_only_its_listed_file_parameters() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-automation-{}-inventory", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+        assert!(check(&roots, "file.open", &json!({"path": &dir})).is_ok(), "a listed path");
+        assert!(check(&roots, "mixer.layout", &json!({"layout": "wide", "path": &dir})).is_err(), "a command that takes no file refuses a top-level path");
+        assert!(check(&roots, "browser.list", &json!({"path": &dir, "out": &dir})).is_err(), "a listing takes no output folder");
+        assert!(check(&roots, "audio.batch", &json!({"folder": &dir, "out": &dir})).is_ok(), "a batch takes its folders");
+        assert!(check(&roots, "file.importMidi", &json!({"path": &dir, "soundfont": &dir})).is_ok(), "a MIDI import takes a SoundFont");
+        assert!(check(&roots, "browser.removeFolder", &json!({"path": &dir})).is_ok(), "a folder in the roots may be removed");
+        assert!(
+            check(&roots, "browser.removeFolder", &json!({"path": &dir, "items": [{"folder": "/etc"}]})).is_err(),
+            "a nested file key in a removal is refused"
+        );
+        assert!(check(&roots, "mixer.layout", &json!({"layout": "wide", "nested": {"path": "/etc"}})).is_err(), "a nested path is refused for any command");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

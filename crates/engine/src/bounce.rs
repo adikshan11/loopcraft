@@ -1,6 +1,7 @@
 //! Turning what plays into audio that can be arranged: rendering a pattern to a file and placing
 //! it as an audio clip. Also project templates and the project's own notes.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use loopcraft_audio::PlayMode;
@@ -208,11 +209,10 @@ fn render_pattern(s: &mut Session, p: &Value, id: &'static str, replace: bool, m
     let io = |at: &Path, e: std::io::Error| Error::Io(format!("{}: {e}", at.display()));
     std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
     let stem = safe_name(&name);
-    let file = (1..10_000)
-        .map(|n| dir.join(if n == 1 { format!("{stem}.wav") } else { format!("{stem} {n}.wav") }))
-        .find(|f| crate::recording::is_free(f))
-        .ok_or_else(|| Error::Io(format!("{}: no free file name", dir.display())))?;
-    let path = file.to_str().ok_or_else(|| Error::Io(format!("{}: the path is not valid Unicode", file.display())))?.to_string();
+    // The name is claimed now, exclusively: what is written later goes into this file, never into one that took its name since.
+    let mut reserved = crate::recording::Reserved::new((1..10_000).map(|n| dir.join(if n == 1 { format!("{stem}.wav") } else { format!("{stem} {n}.wav") })))
+        .map_err(|e| io(&dir, e))?;
+    let path = reserved.path().to_str().ok_or_else(|| Error::Io(format!("{}: the path is not valid Unicode", dir.display())))?.to_string();
     let wav = encode_wav(&audio, WavFormat::Pcm24);
     s.add_sample(&path, audio);
 
@@ -249,8 +249,10 @@ fn render_pattern(s: &mut Session, p: &Value, id: &'static str, replace: bool, m
             project.clips.remove(extra);
         }
     }
-    // Written last: a render that is turned away leaves no file behind.
-    std::fs::write(&file, wav).map_err(|e| io(&file, e))?;
+    // Written last: a render that is turned away leaves no file behind (the reservation goes with it).
+    let at = reserved.path().to_path_buf();
+    reserved.file().write_all(&wav).map_err(|e| io(&at, e))?;
+    reserved.keep();
     Ok(with_render_warnings(json!({"path": path, "channel": placed["channel"], "replaced": replaced}), &warnings))
 }
 
@@ -374,7 +376,8 @@ fn consolidate(s: &mut Session, p: &Value) -> Result<Value> {
     let Some(places) = places(s, &chosen) else {
         let path = s.keep_wav(&audio, |n| format!("Consolidated {n}.wav"))?;
         let warning = format!("The clips changed while they were rendered: the playlist is left as it is, and the audio is kept in {path}");
-        return Ok(json!({"path": path, "replaced": 0, "warning": warning}));
+        // The plugins the render left out are still said: the WAV kept here is as incomplete as one that replaced the clips.
+        return Ok(with_render_warnings(json!({"path": path, "replaced": 0, "warning": warning}), &warnings));
     };
     fits_track(&s.project, track, &ClipSource::Audio { channel: u32::MAX })?;
     // Dry audio goes back through the mixer track its clips played through, when that is one track.
@@ -577,17 +580,23 @@ fn copy_into(s: &Session, source: &str, dir: &Path) -> Option<PathBuf> {
     let path = Path::new(source);
     if s.may_read(source).is_err() {
         let wav = crate::package::loaded_wav(s, source)?.ok()?;
-        let target = free_place(dir, path.with_extension("wav").file_name()?.to_str()?)?;
-        return std::fs::write(&target, wav).ok().map(|()| target);
+        let mut target = free_place(dir, path.with_extension("wav").file_name()?.to_str()?)?;
+        target.file().write_all(&wav).ok()?;
+        return Some(target.keep());
     }
-    let target = free_place(dir, path.file_name().and_then(|n| n.to_str()).unwrap_or("sample.wav"))?;
+    let mut target = free_place(dir, path.file_name().and_then(|n| n.to_str()).unwrap_or("sample.wav"))?;
     // (Only a file is copied: a device of that name would never end.)
-    path.is_file().then(|| std::fs::copy(path, &target).ok()).flatten().map(|_| target)
+    if !path.is_file() {
+        return None;
+    }
+    let mut from = std::fs::File::open(path).ok()?;
+    std::io::copy(&mut from, target.file()).ok()?;
+    Some(target.keep())
 }
 
-/// Where a file `name` can be written in `dir`, with a number where there is one of that name.
-fn free_place(dir: &Path, name: &str) -> Option<PathBuf> {
-    (1..1000).map(|n| if n == 1 { dir.join(name) } else { dir.join(format!("{n}_{name}")) }).find(|t| crate::recording::is_free(t))
+/// Claims a new file in `dir` under the first free name for `name`, with a number where there is one of that name.
+fn free_place(dir: &Path, name: &str) -> Option<crate::recording::Reserved> {
+    crate::recording::Reserved::new((1..1000).map(|n| if n == 1 { dir.join(name) } else { dir.join(format!("{n}_{name}")) })).ok()
 }
 
 /// Removes sampler channels that nothing plays: no notes in any pattern, their own or those of a
@@ -1243,6 +1252,68 @@ mod tests {
         let dry = lens(&mut s, json!({"clips": [0], "sample_rate": 8000, "tail": 5, "effects": false}));
         assert!(dry.0 < rung.0, "{dry:?} {rung:?}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An installed instrument that does not load: its channel is silent in a render, and the render says so.
+    fn unloaded_instrument(name: &str) -> loopcraft_project::Plugin {
+        let hosted = loopcraft_project::Hosted {
+            format: loopcraft_project::Format::Vst3,
+            path: "missing.vst3".into(),
+            id: name.into(),
+            name: name.into(),
+            uid: 901,
+            ..Default::default()
+        };
+        loopcraft_project::Plugin::of_hosted(hosted, true)
+    }
+
+    /// A consolidation whose clips moved keeps its WAV, and says which instrument the render left out.
+    #[test]
+    fn a_consolidation_kept_beside_changed_clips_still_says_which_instrument_it_left_out() {
+        let (mut s, dir) = saved_session("kept-warning");
+        // Channel 0 keeps the render audible; the new channel is the one that does not load and plays a note.
+        let quiet =
+            s.edit().add_channel(loopcraft_project::Channel { name: "Lead".into(), plugin: unloaded_instrument("Surge XT"), ..Default::default() }).unwrap();
+        s.execute("channel.step", &json!({"channel": 0, "step": 12})).unwrap();
+        s.execute("channel.step", &json!({"channel": quiet, "step": 4})).unwrap();
+        s.execute("playlist.addClip", &json!({"start": 0})).unwrap();
+        // The clip the caller expects is not the one in the playlist (moved), so the audio is kept and the playlist left alone.
+        let mut expected = serde_json::to_value(&s.project.clips[0]).unwrap();
+        expected["start"] = json!(96);
+        let out = s.execute("playlist.consolidate", &json!({"expect": [expected], "sample_rate": 8000})).unwrap();
+        assert_eq!(out["replaced"], json!(0), "{out}");
+        let path = out["path"].as_str().unwrap();
+        assert!(std::path::Path::new(path).is_file(), "the audio is kept in {path}");
+        let warnings = out["warnings"].to_string();
+        assert!(warnings.contains("Lead") && warnings.contains("not loaded"), "the kept WAV names the instrument it left out: {out}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A generated file takes a free name exclusively: a link or a file at a name is never written through or over.
+    #[test]
+    fn a_reserved_output_name_is_never_written_through_a_link_or_over_a_file() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-reserved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("take 2.wav"), b"kept").unwrap();
+        // A dangling link where the first name would go: creating the file must not follow it to its target.
+        let elsewhere = dir.join("elsewhere.wav");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&elsewhere, dir.join("take.wav")).unwrap();
+        let names = [dir.join("take.wav"), dir.join("take 2.wav"), dir.join("take 3.wav")];
+        let mut reserved = crate::recording::Reserved::new(names.into_iter()).unwrap();
+        assert_eq!(reserved.path(), dir.join("take 3.wav").as_path(), "the link and the file are skipped");
+        reserved.file().write_all(b"new").unwrap();
+        let kept = reserved.keep();
+        assert!(!elsewhere.exists(), "the link's target was not created");
+        assert_eq!(std::fs::read(dir.join("take 2.wav")).unwrap(), b"kept", "a file that took a name is not overwritten");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"new");
+        // A reservation that is dropped without being kept goes with it.
+        let dropped = crate::recording::Reserved::new(std::iter::once(dir.join("unkept.wav"))).unwrap();
+        let dropped_path = dropped.path().to_path_buf();
+        drop(dropped);
+        assert!(!dropped_path.exists(), "a turned-away render leaves no file");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

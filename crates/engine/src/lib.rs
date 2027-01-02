@@ -1540,17 +1540,13 @@ impl Session {
         if let Some(check) = &self.command_guard {
             check(id, params)?;
         }
-        let (recorded, plan, armed) = (self.records_audio(), self.recording_plan(), self.live.armed);
+        let (recorded, plan) = (self.records_audio(), self.recording_plan());
         let reach = self.reach();
         let result = self.run(id, params);
         let now = self.reach();
-        // Disarming Record ends the take's folders: the folders it was held to go with it. A pause or a seek keeps them.
-        // An open desktop take keeps them too, since its commit writes under them (see `take_held_to`). So does playback
-        // that still runs: a Record marker it reaches can arm Record again and start a take, which must stay held. A stop ends them.
-        // (A Record marker still ahead, though playback has stopped, can arm it again: the folders stay for it.)
-        if armed && !self.live.armed && !self.take_open && !now.playing && !self.with_renderer(|r| r.record_pending()) {
-            self.take_grants = None;
-        }
+        // Disarming Record keeps the folders the takes are held to: playback that is paused at a Pause marker, or stopped, can
+        // still be played on to a Record marker that arms Record again and starts a take, which must stay held. Only a genuine
+        // Stop lets them go (see `stopped` below), so a disarm never releases them.
         if !recorded && self.recording_plan().is_some_and(|plan_now| Some(plan_now) != plan) {
             // A take that begins is held to the folders of a confined command, and never wider than the ones already
             // narrowed for it. A desktop command that begins it keeps those narrowed folders.
@@ -1588,7 +1584,12 @@ impl Session {
         // take open and no Record marker pending, leaves no folders behind: the
         // stop's own seek home is not a reason to hold a take, so it narrows nothing and the takes let go of what they were
         // held to. A stop the audio block makes while this command runs is not the command's, and keeps them.
-        let stopped = id == "transport.stop" && !now.playing && !self.live.armed && !self.take_open && !self.with_renderer(|r| r.record_pending());
+        // Space (`transport.toggle`) stops the same way when it stops playback.
+        let stopped = matches!(id, "transport.stop" | "transport.toggle")
+            && !now.playing
+            && !self.live.armed
+            && !self.take_open
+            && !self.with_renderer(|r| r.record_pending());
         if stopped {
             self.take_grants = None;
         }

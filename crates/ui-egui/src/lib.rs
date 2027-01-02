@@ -1083,7 +1083,7 @@ impl LoopcraftApp {
         let Some(recorder) = self.recorder.as_mut() else { return };
         let (waited, stopped, saved) = (std::mem::take(&mut self.waited), recorder.stop(), loopcraft_engine::prefs::stored());
         let kept = stopped.and_then(|mut file| {
-            let committed = file.read().and_then(|audio| {
+            let committed = self.session.read_take(&mut file).and_then(|audio| {
                 let input = recording::picked(audio.channels.len(), saved.input_channel as usize, saved.input_stereo);
                 let audio = recording::chosen(audio, saved.input_channel as usize, saved.input_stereo, saved.mono_files);
                 let (start, mut take) = self.take_plan(pos, audio.sample_rate, waited);

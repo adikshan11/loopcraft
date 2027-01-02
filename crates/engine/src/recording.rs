@@ -805,6 +805,56 @@ pub(crate) fn is_free(path: &Path) -> bool {
     path.symlink_metadata().is_err()
 }
 
+/// A new file claimed exclusively under the first of the names `candidates` gives that is free. It is created here, so a file
+/// or a link that appears at a name after it was chosen is refused, never written through, and what is written goes through
+/// the handle held here. Dropped unless [`Reserved::keep`] is called, the file is removed: a render that is turned away leaves
+/// no file behind.
+pub(crate) struct Reserved {
+    path: PathBuf,
+    file: std::fs::File,
+    kept: bool,
+}
+
+impl Reserved {
+    /// Claims the first of `candidates` that is free, exclusively (the file is created now, empty).
+    pub(crate) fn new(candidates: impl Iterator<Item = PathBuf>) -> std::io::Result<Self> {
+        for path in candidates {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => return Ok(Reserved { path, file, kept: false }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free file name"))
+    }
+
+    /// The path the file was claimed at.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The handle the file was claimed with: what is written goes through it.
+    pub(crate) fn file(&mut self) -> &mut std::fs::File {
+        &mut self.file
+    }
+
+    /// Keeps the file where it was made, and returns its path.
+    pub(crate) fn keep(mut self) -> PathBuf {
+        self.kept = true;
+        self.path.clone()
+    }
+}
+
+impl Drop for Reserved {
+    /// Removes the file, unless it was kept.
+    fn drop(&mut self) {
+        if !self.kept {
+            // (remove_file does not follow a link: what is there is the file this made, or a link put in its place.)
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 fn unmade(e: loopcraft_audiofile::Error) -> Error {
     Error::Io(format!("the WAV file could not be made: {e}"))
 }
@@ -850,6 +900,17 @@ impl Session {
     /// step. Undo leaves the files on disk.
     pub fn commit_take(&mut self, audio: AudioBuffer, start_tick: u32, take: &Take) -> Result<Value> {
         self.commit_take_from(audio, start_tick, take, None)
+    }
+
+    /// Reads the take back from `capture` for the desktop to keep it. The folders the take is held to now (its begun folders,
+    /// narrowed by every command since) are applied before the capture is reopened by its path, so a command that narrowed the
+    /// take out of the folder it was captured in stops the read, and nothing is reopened under the wider folders.
+    pub fn read_take(&mut self, capture: &mut TakeFile) -> Result<AudioBuffer> {
+        let grants = self.take_held_to(capture.grants.as_ref());
+        self.held_to(grants, |s| {
+            s.may_read(capture.path())?;
+            capture.read()
+        })
     }
 
     /// [`Session::commit_take`] of the take read back from `capture`: when there is no room on the
@@ -1217,6 +1278,32 @@ mod tests {
         assert!(err.contains("Nor could the take be played") && err.contains("no read root"), "{err}");
         drop(capture);
         assert!(path.is_file(), "the take is still on disk where it was captured, after its capture is let go");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The desktop reads a narrowed take back only under the folders it is held to now: a command that narrowed it out of its capture folder stops the read.
+    #[test]
+    fn a_take_narrowed_out_of_its_capture_folder_is_not_reread_when_the_desktop_keeps_it() {
+        let (mut s, dir) = session("desktop-read");
+        let (inside, other) = (dir.join("inside"), dir.join("other"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_owned());
+        s.hold_to(Some(Roots::new(std::slice::from_ref(&dir), std::slice::from_ref(&inside)).unwrap()));
+        let mut capture = s.take_file().unwrap();
+        capture.begin(1, 8000);
+        capture.write(&[0.5; 800]);
+        // The desktop reads the take back under the folders it began in, while nothing has narrowed it.
+        let audio = s.read_take(&mut capture).unwrap();
+        assert_eq!(audio.frames(), 800);
+        // A confined command narrows the open take to `other`: the same read, as the desktop does it at the end, is refused,
+        // so the capture is not reopened under the wider folders, and it stays where it was captured.
+        s.take_grants = Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap());
+        let path = capture.path().to_path_buf();
+        let err = s.read_take(&mut capture).unwrap_err().to_string();
+        assert!(err.contains("no read root"), "{err}");
+        drop(capture);
+        assert!(path.is_file(), "the take is still on disk where it was captured");
         std::fs::remove_dir_all(&dir).ok();
     }
 

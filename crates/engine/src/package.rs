@@ -922,6 +922,35 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// File ▸ Open of a zip, refused under an open take, keeps the sample the project plays cached and unchanged.
+    #[test]
+    fn a_zip_opened_through_file_open_keeps_the_sample_the_project_plays_when_it_is_refused() {
+        let dir = temp("zip-file-open-refused");
+        let path = dir.join("song.zip");
+        let first = encode_wav(&tone(220.0), WavFormat::Pcm16);
+        package_of(&path, &[("samples/a.wav", first.as_slice())]);
+        let mut s = Session::default();
+        // File ▸ Open hands a zip to the package open: the project now plays the sample it unpacked.
+        run(&mut s, "file.open", json!({"path": path}));
+        let i = s.project.channels.iter().position(|ch| ch.plugin.sample.ends_with("a.wav")).unwrap();
+        let sample = s.project.channels[i].plugin.sample.clone();
+        let heard = s.sample(&sample).unwrap().channels.clone();
+        assert_eq!(heard, loopcraft_audiofile::decode(first, Some("wav")).unwrap().channels);
+        // Another package under the same name, opened while a take is open: refused before anything is unpacked or forgotten,
+        // so the sample the project plays stays cached, unchanged, at the path it has.
+        let second = encode_wav(&tone(330.0), WavFormat::Pcm16);
+        package_of(&path, &[("samples/a.wav", second.as_slice())]);
+        s.hold_to(Some(crate::Roots::new(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap()));
+        s.set_take_open(true);
+        let refused = s.execute("file.open", &json!({"path": path}));
+        assert!(refused.is_err(), "the replacement is refused under an open take");
+        assert!(s.sample(&sample).is_some_and(|audio| audio.channels == heard), "the cached sample the project plays is kept");
+        assert_eq!(s.project.channels[i].plugin.sample, sample, "the channel still plays the same file");
+        s.set_take_open(false);
+        s.hold_to(None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_sample_is_pointed_at_by_what_it_named_in_the_package() {
         // Unpacked beside a relative package, the first sample's new path is also a later member's name.

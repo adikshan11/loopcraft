@@ -1706,3 +1706,74 @@ fn a_confined_stop_with_record_off_lets_the_takes_go() {
     assert!(s.take_grants.is_none(), "a confined stop with Record off lets the takes go");
     let _ = std::fs::remove_dir_all(&other);
 }
+
+/// A confined agent granted only the drums folder of a library folder it may not read finds the drum files. The walk starts from
+/// the folder the agent may read, since it may not list the library folder that holds it; the library's own files stay out.
+#[test]
+fn a_library_search_reaches_a_permitted_subfolder_of_a_folder_it_may_not_read() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let (library, drums) = (dir.join("lib-sub-root"), dir.join("lib-sub-root").join("drums"));
+    std::fs::create_dir_all(&drums).unwrap();
+    std::fs::write(drums.join("kick-permitted.wav"), b"").unwrap();
+    std::fs::write(library.join("snare-not-permitted.wav"), b"").unwrap();
+    let mut s = Session::default();
+    run(&mut s, "browser.addFolder", json!({"path": library}));
+    s.hold_to(Some(Roots::new(std::slice::from_ref(&drums), &[]).unwrap()));
+    let found = s.execute("browser.search", &json!({"query": ".wav"})).unwrap().to_string();
+    s.hold_to(None);
+    assert!(found.contains("kick-permitted.wav"), "the permitted drum file is found: {found}");
+    assert!(!found.contains("snare-not-permitted.wav"), "the library's own file is not listed: {found}");
+    std::fs::remove_dir_all(&dir.join("lib-sub-root")).unwrap();
+}
+
+/// A Pause marker stops playback where it stands. Record disarmed there keeps the folders the takes are held to, since a later
+/// Play reaches the Record marker from that position. Space (`transport.toggle`) is a genuine Stop once Record is off, and lets them go.
+#[test]
+fn a_pause_marker_keeps_the_takes_folders_through_a_disarm_and_space_releases_them() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let (inside, other) = (dir.join("pause-inside"), dir.join("pause-other"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = Session { path: Some(inside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    run(&mut s, "marker.add", json!({"tick": 1920, "kind": "end"}));
+    run(&mut s, "marker.add", json!({"tick": 480, "kind": "pause"}));
+    run(&mut s, "marker.add", json!({"tick": 960, "kind": "record"}));
+    run(&mut s, "transport.mode", json!({"mode": "song"}));
+    // Record is armed under both folders; a seek under `other` narrows the take to it.
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    run(&mut s, "transport.record", json!({"on": true, "play": false}));
+    run(&mut s, "transport.play", json!({}));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+    run(&mut s, "transport.seek", json!({"tick": 0}));
+    s.hold_to(None);
+    let narrowed = s.take_grants.as_ref().map(|held| held.write().to_vec());
+    assert!(narrowed.as_ref().is_some_and(|held| !held.is_empty()), "{narrowed:?}");
+    // The audio block plays on to the Pause marker and stops there, with no command made that stop.
+    let mut block = [0.0f32; 2 * 333];
+    let mut blocks = 0;
+    while s.with_renderer(|r| r.playing) && blocks < 4000 {
+        s.with_renderer(|r| r.render(&mut block));
+        blocks += 1;
+    }
+    let paused_at = s.with_renderer(|r| r.pos_ticks());
+    assert!(!s.with_renderer(|r| r.playing) && paused_at > 0.0 && paused_at < 960.0, "the pause marker paused the song at {paused_at}");
+    // Record disarmed while paused keeps the folders: resuming from there can still reach the Record marker.
+    run(&mut s, "transport.record", json!({"on": false}));
+    assert_eq!(s.take_grants.as_ref().map(|held| held.write().to_vec()), narrowed, "a disarm while paused keeps the takes' folders");
+    run(&mut s, "transport.play", json!({}));
+    let mut blocks = 0;
+    while s.with_renderer(|r| r.playing && r.pos_ticks() < 700.0) && blocks < 4000 {
+        s.with_renderer(|r| r.render(&mut block));
+        blocks += 1;
+    }
+    assert!(s.with_renderer(|r| r.playing), "playback runs again from the pause");
+    assert_eq!(s.take_grants.as_ref().map(|held| held.write().to_vec()), narrowed, "playing on keeps the folders");
+    // Space stops the song. With Record off, that is a genuine Stop, and it lets the takes' folders go.
+    run(&mut s, "transport.toggle", json!({}));
+    assert!(!s.with_renderer(|r| r.playing), "Space stopped the song");
+    assert!(s.take_grants.is_none(), "Space, a genuine Stop with Record off, releases the takes' folders");
+    std::fs::remove_dir_all(&dir.join("pause-inside")).ok();
+    std::fs::remove_dir_all(&dir.join("pause-other")).ok();
+}
