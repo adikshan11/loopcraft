@@ -1724,7 +1724,7 @@ fn a_library_search_reaches_a_permitted_subfolder_of_a_folder_it_may_not_read() 
     s.hold_to(None);
     assert!(found.contains("kick-permitted.wav"), "the permitted drum file is found: {found}");
     assert!(!found.contains("snare-not-permitted.wav"), "the library's own file is not listed: {found}");
-    std::fs::remove_dir_all(&dir.join("lib-sub-root")).unwrap();
+    std::fs::remove_dir_all(dir.join("lib-sub-root")).unwrap();
 }
 
 /// A Pause marker stops playback where it stands. Record disarmed there keeps the folders the takes are held to, since a later
@@ -1774,6 +1774,6 @@ fn a_pause_marker_keeps_the_takes_folders_through_a_disarm_and_space_releases_th
     run(&mut s, "transport.toggle", json!({}));
     assert!(!s.with_renderer(|r| r.playing), "Space stopped the song");
     assert!(s.take_grants.is_none(), "Space, a genuine Stop with Record off, releases the takes' folders");
-    std::fs::remove_dir_all(&dir.join("pause-inside")).ok();
-    std::fs::remove_dir_all(&dir.join("pause-other")).ok();
+    std::fs::remove_dir_all(dir.join("pause-inside")).ok();
+    std::fs::remove_dir_all(dir.join("pause-other")).ok();
 }

@@ -1235,13 +1235,11 @@ mod tests {
             uid: 77,
             ..Hosted::default()
         };
-        let mut saved = Insert::default();
-        saved.effects = vec![EffectSlot { plugin: Plugin::of_hosted(installed, false), ..EffectSlot::default() }];
+        let saved = Insert { effects: vec![EffectSlot { plugin: Plugin::of_hosted(installed, false), ..EffectSlot::default() }], ..Insert::default() };
         let state = dir.join("verb.loopmix");
         std::fs::write(&state, serde_json::to_vec(&saved).unwrap()).unwrap();
         // The project is given as a relative path, so the folder of the project is not the folder of the state.
-        let mut s = Session::default();
-        s.path = Some("song.loopproj".into());
+        let mut s = Session { path: Some("song.loopproj".into()), ..Session::default() };
         assert_eq!(run(&mut s, "mixer.loadState", json!({"insert": 2, "path": state.to_str().unwrap()}))["effects"], json!(1));
         let hosted = s.project.mixer[2].effects[0].plugin.hosted.as_deref().unwrap();
         assert!(hosted.uid != 0 && hosted.uid != 77, "the loaded copy has a uid of its own, not the state's ({})", hosted.uid);

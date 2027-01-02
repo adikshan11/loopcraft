@@ -199,8 +199,7 @@ mod tests {
         let state = states.join("far.loopchan");
         std::fs::write(&state, serde_json::to_vec(&source).unwrap()).unwrap();
         // The project is given as a relative path, so the folder of the project is not the folder of the state.
-        let mut s = Session::default();
-        s.path = Some("song.loopproj".into());
+        let mut s = Session { path: Some("song.loopproj".into()), ..Session::default() };
         run(&mut s, "channel.add", json!({"kind": "pluck"}));
         let i = s.channel;
         run(&mut s, "channel.loadState", json!({"channel": i, "path": state.to_str().unwrap()}));
