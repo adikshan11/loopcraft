@@ -1277,9 +1277,10 @@ mod tests {
         s.execute("channel.step", &json!({"channel": 0, "step": 12})).unwrap();
         s.execute("channel.step", &json!({"channel": quiet, "step": 4})).unwrap();
         s.execute("playlist.addClip", &json!({"start": 0})).unwrap();
-        // The clip the caller expects is not the one in the playlist (moved), so the audio is kept and the playlist left alone.
-        let mut expected = serde_json::to_value(&s.project.clips[0]).unwrap();
-        expected["start"] = json!(96);
+        // The caller takes its copy of the clip before the playlist moves it: the render is of that copy, audible as it was, and
+        // since the playlist no longer holds the clip where it was, the audio is kept and the playlist left alone.
+        let expected = serde_json::to_value(&s.project.clips[0]).unwrap();
+        s.edit().clips[0].start = 96;
         let out = s.execute("playlist.consolidate", &json!({"expect": [expected], "sample_rate": 8000})).unwrap();
         assert_eq!(out["replaced"], json!(0), "{out}");
         let path = out["path"].as_str().unwrap();

@@ -1302,8 +1302,8 @@ mod tests {
         let path = capture.path().to_path_buf();
         let err = s.read_take(&mut capture).unwrap_err().to_string();
         assert!(err.contains("no read root"), "{err}");
-        drop(capture);
         assert!(path.is_file(), "the take is still on disk where it was captured");
+        drop(capture);
         std::fs::remove_dir_all(&dir).ok();
     }
 
