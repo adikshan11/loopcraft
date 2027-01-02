@@ -402,7 +402,10 @@ fn consolidate(s: &mut Session, p: &Value) -> Result<Value> {
         place += 1;
         !places.contains(&(place - 1))
     });
-    Ok(with_render_warnings(json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "replaced": places.len()}), &warnings))
+    Ok(with_render_warnings(
+        json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "replaced": places.len()}),
+        &warnings,
+    ))
 }
 
 /// Freezes a playlist track: renders its clips as a bounce does, through their channels and the
@@ -443,7 +446,10 @@ fn freeze(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(clip) = project.clips.last_mut() {
         clip.audio.frozen = id;
     }
-    Ok(with_render_warnings(json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "frozen": places.len()}), &warnings))
+    Ok(with_render_warnings(
+        json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "frozen": places.len()}),
+        &warnings,
+    ))
 }
 
 /// Replaces the frozen render with its originals in this arrangement. Other arrangements

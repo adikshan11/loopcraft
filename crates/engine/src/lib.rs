@@ -1580,11 +1580,7 @@ impl Session {
         // take open and no Record marker pending, leaves no folders behind: the
         // stop's own seek home is not a reason to hold a take, so it narrows nothing and the takes let go of what they were
         // held to. A stop the audio block makes while this command runs is not the command's, and keeps them.
-        let stopped = id == "transport.stop"
-            && !now.playing
-            && !self.live.armed
-            && !self.take_open
-            && !self.with_renderer(|r| r.record_pending());
+        let stopped = id == "transport.stop" && !now.playing && !self.live.armed && !self.take_open && !self.with_renderer(|r| r.record_pending());
         if stopped {
             self.take_grants = None;
         }

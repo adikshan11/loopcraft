@@ -576,7 +576,9 @@ fn program_change(s: &mut Session, p: &Value) -> Result<Value> {
     let mut queued = false;
     let mut out = json!(change);
     if !c.has_output_host {
-        out["warning"] = json!("no MIDI output host: connect to the desktop app with loopcraft-cli mcp --automation-read-root <folder> --automation-write-root <folder> --bridge <port>");
+        out["warning"] = json!(
+            "no MIDI output host: connect to the desktop app with loopcraft-cli mcp --automation-read-root <folder> --automation-write-root <folder> --bridge <port>"
+        );
     } else if port.is_empty() {
         out["warning"] = json!("no MIDI output port is picked: choose one in Options > MIDI settings");
     } else {
