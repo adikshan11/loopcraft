@@ -1170,13 +1170,16 @@ impl LoopcraftApp {
         if want == std::mem::replace(&mut self.capture_wanted, want) {
             return;
         }
+        // Read now, not from the snapshot: a Stop or a disarm since then must not start a capture under grants already let go.
+        let rolling = self.session.live.armed && self.session.record_audio && self.session.with_renderer(|r| r.playing);
         if !want {
             self.end_take();
         } else if !self.session.song_mode {
             self.status = "Audio is recorded into the playlist: switch to song mode (L)".into();
-        } else if self.recorder.is_some() && self.session.live.armed && self.session.record_audio && self.session.with_renderer(|r| r.playing) {
-            // (`want` came from the frame's snapshot, taken before this frame's control requests ran: a Stop or a disarm
-            // since then must not start a capture under grants that are already let go. The frame after sees it.)
+        } else if self.recorder.is_some() && !rolling {
+            // Not rolling after all: the latch goes back so that the next frame tries again, once the song plays.
+            self.capture_wanted = false;
+        } else if self.recorder.is_some() {
             match self.start_capture() {
                 // Read once the device is open: opening it takes a moment, and the song plays on.
                 Ok(()) => {

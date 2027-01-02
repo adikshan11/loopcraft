@@ -1542,7 +1542,8 @@ impl Session {
         // Disarming Record ends the take's folders: the folders it was held to go with it. A pause or a seek keeps them.
         // An open desktop take keeps them too, since its commit writes under them (see `take_held_to`). So does playback
         // that still runs: a Record marker it reaches can arm Record again and start a take, which must stay held. A stop ends them.
-        if armed && !self.live.armed && !self.take_open && !now.playing {
+        // (A Record marker still ahead, though playback has stopped, can arm it again: the folders stay for it.)
+        if armed && !self.live.armed && !self.take_open && !now.playing && !self.with_renderer(|r| r.record_pending()) {
             self.take_grants = None;
         }
         if !recorded && self.recording_plan().is_some_and(|plan_now| Some(plan_now) != plan) {
