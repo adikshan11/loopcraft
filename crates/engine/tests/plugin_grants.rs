@@ -449,6 +449,9 @@ fn a_channel_state_is_held_to_its_plugin_folder_state_folder_and_loader_file(fol
     let near_uid = {
         let mut probe = Session::default();
         run(&mut probe, "file.open", song.clone());
+        // The probe's own loads finish before it goes, and are drained, so none of them counts in a later check.
+        settle(&probe);
+        drop(LOADED.lock().unwrap_or_else(PoisonError::into_inner).drain(..));
         probe.project.hosted().find(|hosted| Path::new(&hosted.path) == near).map(|hosted| json!(hosted.uid)).unwrap()
     };
 
