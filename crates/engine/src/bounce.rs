@@ -1254,8 +1254,8 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// An installed instrument that does not load: its channel is silent in a render, and the render says so.
-    fn unloaded_instrument(name: &str) -> loopcraft_project::Plugin {
+    /// An installed effect that does not load: it passes the sound on unchanged, and a render says so.
+    fn unloaded_effect(name: &str) -> loopcraft_project::Plugin {
         let hosted = loopcraft_project::Hosted {
             format: loopcraft_project::Format::Vst3,
             path: "missing.vst3".into(),
@@ -1264,18 +1264,17 @@ mod tests {
             uid: 901,
             ..Default::default()
         };
-        loopcraft_project::Plugin::of_hosted(hosted, true)
+        loopcraft_project::Plugin::of_hosted(hosted, false)
     }
 
-    /// A consolidation whose clips moved keeps its WAV, and says which instrument the render left out.
+    /// A consolidation whose clips moved keeps its WAV, and says which plugin the render left out.
     #[test]
-    fn a_consolidation_kept_beside_changed_clips_still_says_which_instrument_it_left_out() {
+    fn a_consolidation_kept_beside_changed_clips_still_says_which_plugin_it_left_out() {
         let (mut s, dir) = saved_session("kept-warning");
-        // Channel 0 keeps the render audible; the new channel is the one that does not load and plays a note.
-        let quiet =
-            s.edit().add_channel(loopcraft_project::Channel { name: "Lead".into(), plugin: unloaded_instrument("Surge XT"), ..Default::default() }).unwrap();
+        // Channel 0 plays through its track, where the effect that does not load passes the sound on: the render is audible.
         s.execute("channel.step", &json!({"channel": 0, "step": 12})).unwrap();
-        s.execute("channel.step", &json!({"channel": quiet, "step": 4})).unwrap();
+        let insert = s.project.channels[0].insert;
+        s.edit().mixer[insert].effects.push(loopcraft_project::EffectSlot { plugin: unloaded_effect("Verb Pro"), ..Default::default() });
         s.execute("playlist.addClip", &json!({"start": 0})).unwrap();
         // The caller takes its copy of the clip before the playlist moves it: the render is of that copy, audible as it was, and
         // since the playlist no longer holds the clip where it was, the audio is kept and the playlist left alone.
@@ -1286,7 +1285,7 @@ mod tests {
         let path = out["path"].as_str().unwrap();
         assert!(std::path::Path::new(path).is_file(), "the audio is kept in {path}");
         let warnings = out["warnings"].to_string();
-        assert!(warnings.contains("Lead") && warnings.contains("not loaded"), "the kept WAV names the instrument it left out: {out}");
+        assert!(warnings.contains("Verb Pro") && warnings.contains("not loaded"), "the kept WAV names the plugin it left out: {out}");
         std::fs::remove_dir_all(dir).ok();
     }
 
