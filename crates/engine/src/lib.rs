@@ -686,6 +686,16 @@ impl Default for Session {
     }
 }
 
+/// Locks the renderer for a caller. A block that panicked poisons the lock and leaves its flag set: the caller's moves are the
+/// caller's again, so a poisoned lock is recovered here, and every path that takes the renderer goes through this.
+pub(crate) fn lock_renderer(renderer: &Mutex<Renderer>) -> std::sync::MutexGuard<'_, Renderer> {
+    renderer.lock().unwrap_or_else(|poison| {
+        let mut guard = PoisonError::into_inner(poison);
+        guard.recovered();
+        guard
+    })
+}
+
 impl Session {
     pub fn new(project: Project) -> Self {
         // The user starts LoopCraft: the preferences are looked over against their scripts.
@@ -783,12 +793,7 @@ impl Session {
     /// as long as this holds the renderer, so `f` reads, sets or swaps and leaves: what takes
     /// time or memory is made before and freed after (hand it out of `f` for that).
     pub fn with_renderer<T>(&self, f: impl FnOnce(&mut Renderer) -> T) -> T {
-        f(&mut self.renderer.lock().unwrap_or_else(|poison| {
-            let mut renderer = PoisonError::into_inner(poison);
-            // A block that panicked left its flag set: the caller's moves are the caller's again.
-            renderer.recovered();
-            renderer
-        }))
+        f(&mut lock_renderer(&self.renderer))
     }
 
     /// Copy-on-write access for commands; [`Session::execute`] turns the change into an undo step.
