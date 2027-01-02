@@ -1214,7 +1214,7 @@ mod tests {
         s.take_grants = Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap());
         let path = capture.path().to_path_buf();
         let err = s.commit_captured_take(audio, 0, &Take::default(), &mut capture).unwrap_err().to_string();
-        assert!(err.contains("Nor could the take be played") && err.contains("outside the read root"), "{err}");
+        assert!(err.contains("Nor could the take be played") && err.contains("no read root"), "{err}");
         drop(capture);
         assert!(path.is_file(), "the take is still on disk where it was captured, after its capture is let go");
         std::fs::remove_dir_all(&dir).ok();
