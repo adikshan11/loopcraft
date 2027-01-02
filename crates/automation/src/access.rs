@@ -174,7 +174,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let roots = Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
         assert!(check(&roots, "browser.search", &json!({"query": "kick"})).is_ok());
-        let mut direct = Scoped::new(Box::new(Headless(Session::default())), roots.clone(), &[dir.clone()], &[dir.clone()]).unwrap();
+        let mut direct = Scoped::new(Box::new(Headless(Session::default())), roots.clone(), std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
         assert!(direct.call("browser.search", &json!({"query": "kick"})).is_err(), "a direct search is refused");
         assert!(check(&roots, "mixer.effect", &json!({"insert": 1, "slot": 0, "sample": ""})).is_ok());
         assert_eq!(absolute(&json!({"sample": ""}))["sample"], json!(""), "an empty sample stays empty");

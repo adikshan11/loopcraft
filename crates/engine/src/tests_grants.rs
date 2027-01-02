@@ -1503,8 +1503,7 @@ fn a_take_commits_under_the_narrowing_made_while_it_was_open() {
     let dir = autosave::data_dir().unwrap();
     std::fs::create_dir_all(&dir).unwrap();
     let wide = Roots::new(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
-    let mut s = Session::default();
-    s.take_grants = Some(wide.clone());
+    let mut s = Session { take_grants: Some(wide.clone()), ..Session::default() };
     s.live.armed = true;
     s.set_take_open(true);
     // A confined command narrows the take while it is open, and Record is then disarmed.
