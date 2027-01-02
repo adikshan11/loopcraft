@@ -459,7 +459,8 @@ fn a_channel_state_is_held_to_its_plugin_folder_state_folder_and_loader_file(fol
     // the project directory): refused under grants, and the channel is kept each time.
     for spelling in ["far.clap", "./far.clap", "../far/far.clap", "far/far.clap"] {
         let relative = write_state(read.join("relative.loopchan"), json!(spelling), None);
-        let mut s = Session { path: Some(read.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+        let mut s = Session::default();
+        s.path = Some(read.join("song.loopproj").to_str().unwrap().to_owned());
         s.hold_to(folders.agent());
         let before = s.project.clone();
         let refused = s.execute("channel.loadState", &json!({"channel": 0, "path": &relative}));
