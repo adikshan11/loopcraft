@@ -1178,6 +1178,8 @@ mod tests {
         let (mut s, dir) = session("uncaptured-take-dir");
         let recordings = dir.join("recordings");
         assert_eq!(s.take_dir(None).unwrap(), recordings, "unconfined, the recordings folder is used");
+        // A grant names a folder that exists: `Roots::new` checks it.
+        std::fs::create_dir_all(dir.join("other")).unwrap();
         let elsewhere = Roots::new(std::slice::from_ref(&dir.join("other")), std::slice::from_ref(&dir.join("other"))).unwrap();
         s.hold_to(Some(elsewhere));
         assert!(s.take_dir(None).is_err(), "the recordings folder is outside the write roots: refused");

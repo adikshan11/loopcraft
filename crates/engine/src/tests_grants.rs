@@ -1452,8 +1452,10 @@ fn a_narrowing_refuses_a_granted_folder_that_became_a_link() {
     assert!(crate::narrowed(Some(&held), &granted).is_err(), "the link is not followed to the folder it points to");
 }
 
-/// Playback that a jump moves on, with no command, changes the loop the next command's sync installs. That is playback's
-/// own move, not a command's: an unrelated confined command that runs while playback plays on does not narrow the take.
+/// Playback that a jump moves on, with no command, leaves the playhead past the jump. That is playback's own move, not a
+/// command's: an unrelated confined command that runs after it does not narrow the take.
+/// The loop is the one loop marker's: a song loops from the marker before its loop marker to it, so the jump's landing at
+/// tick 600 lies inside it. (With a loop end before the landing, playback would wrap back before it.)
 #[test]
 fn a_loop_the_block_moved_the_playhead_into_does_not_narrow_a_take() {
     crate::scope::isolate();
@@ -1464,7 +1466,6 @@ fn a_loop_the_block_moved_the_playhead_into_does_not_narrow_a_take() {
     let mut s = Session { path: Some(inside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
     run(&mut s, "marker.add", json!({"tick": 1920, "kind": "end"}));
     run(&mut s, "marker.add", json!({"tick": 100, "kind": "jump", "to": 600}));
-    run(&mut s, "marker.add", json!({"tick": 480, "kind": "loop"}));
     run(&mut s, "marker.add", json!({"tick": 1440, "kind": "loop"}));
     run(&mut s, "transport.mode", json!({"mode": "song"}));
     // A confined seek under `other` narrows the take to the folders both cover.

@@ -3392,9 +3392,10 @@ fn a_refused_new_project_import_caches_no_soundfont() {
     let before = s.project.clone();
     assert!(s.soundfont(&font_name).is_none(), "nothing is cached before the import");
     let path = path.to_str().unwrap();
+    // The view only imports at once with `choose`: without it, it opens the dialog, which reads no font and refuses nothing.
     for (id, params) in [
         ("file.importMidi", json!({"path": path, "mode": "newProject", "soundfont": font_name})),
-        ("view.midiImport", json!({"path": path, "mode": "newProject", "soundfont": font_name})),
+        ("view.midiImport", json!({"path": path, "mode": "newProject", "soundfont": font_name, "choose": true})),
     ] {
         let imported = s.execute(id, &params);
         assert!(imported.is_err(), "{id}: the refused import is an error: {imported:?}");
