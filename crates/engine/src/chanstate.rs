@@ -186,13 +186,14 @@ mod tests {
         let states = dir.join("states");
         std::fs::create_dir_all(&states).unwrap();
         let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
-        // The state, kept in a folder of its own, names an installed instrument whose loaded copy had uid 77.
+        // The state, kept in a folder of its own, names an installed instrument whose loaded copy had a uid of the process's own.
+        let state_uid = crate::new_uid();
         let installed = Hosted {
             format: Format::Clap,
             path: dir.join("far.clap").to_str().unwrap().into(),
             id: "far".into(),
             name: "Far".into(),
-            uid: 77,
+            uid: state_uid,
             ..Hosted::default()
         };
         let source = Channel { plugin: Plugin::of_hosted(installed, true), ..Channel::default() };
@@ -204,7 +205,7 @@ mod tests {
         let i = s.channel;
         run(&mut s, "channel.loadState", json!({"channel": i, "path": state.to_str().unwrap()}));
         let hosted = s.project.channels[i].plugin.hosted.as_deref().unwrap();
-        assert!(hosted.uid != 0 && hosted.uid != 77, "the loaded copy has a uid of its own, not the state's ({})", hosted.uid);
+        assert!(hosted.uid != 0 && hosted.uid != state_uid, "the loaded copy has a uid of its own, not the state's ({})", hosted.uid);
         assert!(s.project.uids_given(), "every installed copy in the project has a uid of its own");
         std::fs::remove_dir_all(&dir).unwrap();
     }

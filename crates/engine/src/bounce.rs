@@ -1274,6 +1274,9 @@ mod tests {
         let elsewhere = dir.join("elsewhere.wav");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&elsewhere, dir.join("take.wav")).unwrap();
+        // Where links cannot be made, the first name is taken by a file instead: the same skip, on every platform.
+        #[cfg(not(unix))]
+        std::fs::write(dir.join("take.wav"), b"taken").unwrap();
         let names = [dir.join("take.wav"), dir.join("take 2.wav"), dir.join("take 3.wav")];
         let mut reserved = crate::recording::Reserved::new(names.into_iter()).unwrap();
         assert_eq!(reserved.path(), dir.join("take 3.wav").as_path(), "the link and the file are skipped");

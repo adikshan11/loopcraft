@@ -5025,7 +5025,10 @@ mod tests {
         app.recording = true;
         app.session.live.armed = true;
         let command = if playing { "transport.play" } else { "transport.stop" };
-        app.session.execute(command, &json!({})).unwrap();
+        // A Play while the renderer already plays re-anchors the take's start, so the frame sends it only to start playback.
+        if !(playing && app.session.with_renderer(|r| r.playing)) {
+            app.session.execute(command, &json!({})).unwrap();
+        }
         app.session.live.armed = true;
         app.transport.playing = playing;
         app.record_audio();

@@ -907,10 +907,14 @@ impl Session {
     /// take out of the folder it was captured in stops the read, and nothing is reopened under the wider folders.
     pub fn read_take(&mut self, capture: &mut TakeFile) -> Result<AudioBuffer> {
         let grants = self.take_held_to(capture.grants.as_ref());
-        self.held_to(grants, |s| {
-            s.may_read(capture.path())?;
-            capture.read()
-        })
+        // A take is read back from a folder it may read, or one it was written into (docs/agents.md: a take put in a write root
+        // can be used while it is loaded). Refused in both, the capture is left on disk: the take is not let go with the refusal.
+        let granted = self.held_to(grants, |s| s.may_read(capture.path()).or_else(|read| s.may_write(capture.path()).map_err(|_| read)));
+        if let Err(e) = granted {
+            capture.kept = true;
+            return Err(Error::BadParam(format!("{e}. The take is kept as it was recorded, in {}", capture.path().display())));
+        }
+        capture.read()
     }
 
     /// [`Session::commit_take`] of the take read back from `capture`: when there is no room on the
@@ -1056,9 +1060,10 @@ impl Session {
         input: (usize, usize),
         name: impl Fn(u32) -> String,
     ) -> std::result::Result<(Vec<Kept>, String), String> {
-        // The project reads the take's file back, under the grants held now. A folder a confined command narrowed out is not
-        // read into it: the file stays where it was captured, kept there, and the caller says where.
-        if let Err(e) = self.may_read(capture.path()) {
+        // The project reads the take's file back, under the grants held now: a folder it may read, or one it may write (as `read_take`).
+        // A folder a confined command narrowed out of both is not read into it: the file stays where it was captured, kept there,
+        // and the caller says where.
+        if let Err(e) = self.may_read(capture.path()).or_else(|read| self.may_write(capture.path()).map_err(|_| read)) {
             capture.kept = true;
             return Err(format!("{}: {e}", capture.path().display()));
         }
@@ -1298,12 +1303,17 @@ mod tests {
         assert_eq!(audio.frames(), 800);
         // A confined command narrows the open take to `other`: the same read, as the desktop does it at the end, is refused,
         // so the capture is not reopened under the wider folders, and it stays where it was captured.
+        // Narrowed to the folder it was written into (write only), the take is still read back: a take put in a write root can be used.
+        s.take_grants = Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap());
+        assert_eq!(s.read_take(&mut capture).unwrap().frames(), 800, "a take in a write root is read back");
         s.take_grants = Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap());
         let path = capture.path().to_path_buf();
         let err = s.read_take(&mut capture).unwrap_err().to_string();
-        assert!(err.contains("no read root"), "{err}");
+        assert!(err.contains("no read root") && err.contains("is kept as it was recorded"), "{err}");
         assert!(path.is_file(), "the take is still on disk where it was captured");
+        // Dropped as the desktop does when the read is refused: the capture is kept, so the drop leaves it on disk.
         drop(capture);
+        assert!(path.is_file(), "the refused take's file survives the drop");
         std::fs::remove_dir_all(&dir).ok();
     }
 
