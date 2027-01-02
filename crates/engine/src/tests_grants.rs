@@ -1777,3 +1777,29 @@ fn a_pause_marker_keeps_the_takes_folders_through_a_disarm_and_space_releases_th
     std::fs::remove_dir_all(dir.join("pause-inside")).ok();
     std::fs::remove_dir_all(dir.join("pause-other")).ok();
 }
+
+/// A Stop marker that the audio callback reaches between two `reach` snapshots is not a command change: the callback's Stop
+/// is not made by a command, so it must not count as one. The control makes a command's own move count as a change.
+#[test]
+fn a_stop_marker_reached_between_the_reach_snapshots_is_not_a_command_change() {
+    crate::scope::isolate();
+    let mut s = Session::default();
+    run(&mut s, "marker.add", json!({"tick": 480, "kind": "stop"}));
+    run(&mut s, "marker.add", json!({"tick": 1920, "kind": "end"}));
+    run(&mut s, "transport.mode", json!({"mode": "song"}));
+    run(&mut s, "transport.play", json!({}));
+    let before = s.reach();
+    assert!(before.playing, "the song plays before the Stop marker");
+    let mut block = [0.0f32; 2 * 333];
+    let mut blocks = 0;
+    while s.with_renderer(|r| r.playing) && blocks < 4000 {
+        s.with_renderer(|r| r.render(&mut block));
+        blocks += 1;
+    }
+    let now = s.reach();
+    assert!(!now.playing, "the Stop marker stopped the song");
+    assert!(!now.changed_by_command(&before), "a Stop the audio callback made is not a command's change");
+    let mut moved = before.clone();
+    moved.command_moves += 1;
+    assert!(moved.changed_by_command(&before), "a command that moves the playhead is a change");
+}

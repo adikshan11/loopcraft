@@ -1417,6 +1417,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// An export, whole mix, stems or song, names each installed plugin it could not load and would have heard, once.
     #[test]
     fn an_export_names_the_installed_plugins_that_did_not_load() {
         let (mut s, dir) = demo();
@@ -1450,6 +1451,11 @@ mod tests {
         // Nor is an effect that is switched off.
         run(&mut s, "mixer.effect", json!({"insert": 1, "slot": slot, "enabled": false}));
         assert!(loop_export(&mut s, &dir.join("off.wav"), json!({})).is_empty());
+        // A song export is rendered the same way: the effect on a track that reaches the output is named there too.
+        run(&mut s, "mixer.effect", json!({"insert": 1, "slot": slot, "enabled": true}));
+        let song = export(&mut s, "file.export", &dir.join("song.wav"), &[json!({"mode": "song", "sample_rate": 8000, "tail_mode": "cut"})]);
+        let song: Vec<&str> = song["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(song.iter().any(|w| w.contains("Big Verb") && w.contains("passes through") && says_why(w)), "{song:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
