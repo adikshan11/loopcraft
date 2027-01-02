@@ -455,15 +455,18 @@ fn a_channel_state_is_held_to_its_plugin_folder_state_folder_and_loader_file(fol
         probe.project.hosted().find(|hosted| Path::new(&hosted.path) == near).map(|hosted| json!(hosted.uid)).unwrap()
     };
 
-    // A relative plugin path names no folder: refused under grants, and the channel is kept.
-    let relative = write_state(read.join("relative.loopchan"), json!("far.clap"), None);
-    let mut s = Session::default();
-    s.hold_to(folders.agent());
-    let before = s.project.clone();
-    let refused = s.execute("channel.loadState", &json!({"channel": 0, "path": &relative}));
-    assert!(refused.unwrap_err().to_string().contains("outside the read root"), "a relative plugin path is refused");
-    assert!(s.project == before, "the channel is kept");
-    assert_eq!(loads(&s, Path::new("far.clap")), 0);
+    // A relative plugin path names no folder, whichever way it is spelled (a bare name, `./`, `../`, or a folder relative to
+    // the project directory): refused under grants, and the channel is kept each time.
+    for spelling in ["far.clap", "./far.clap", "../far/far.clap", "far/far.clap"] {
+        let relative = write_state(read.join("relative.loopchan"), json!(spelling), None);
+        let mut s = Session { path: Some(read.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+        s.hold_to(folders.agent());
+        let before = s.project.clone();
+        let refused = s.execute("channel.loadState", &json!({"channel": 0, "path": &relative}));
+        assert!(refused.unwrap_err().to_string().contains("outside the read root"), "a relative plugin path {spelling} is refused");
+        assert!(s.project == before, "the channel is kept for {spelling}");
+        assert_eq!(loads(&s, Path::new(spelling)), 0, "{spelling} is not loaded");
+    }
 
     // A state in a folder of its own names the plugin in the read root. With only the state's folder granted, the plugin is
     // refused; with both granted, it loads, and the channel adopts the copy's identity.
