@@ -1595,6 +1595,55 @@ fn a_stop_while_already_stopped_releases_the_takes_a_paused_edit_retained() {
     let _ = std::fs::remove_dir_all(&other);
 }
 
+/// A Stop that lands after the desktop took its frame snapshot and before capture starts keeps the take held to the folders
+/// its play was given: the capture is refused outside them, and nothing is written there.
+#[test]
+fn a_stop_between_the_frame_snapshot_and_capture_keeps_the_take_in_its_folders() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let (inside, outside) = (dir.join("snapshot-inside"), dir.join("snapshot-outside"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let mut s = Session { path: Some(outside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap()));
+    run(&mut s, "transport.record", json!({"on": true, "play": false}));
+    run(&mut s, "options.recordAudio", json!({"on": true}));
+    run(&mut s, "transport.play", json!({}));
+    // The desktop's frame: its snapshot is taken, then an unconfined Stop runs, then capture starts.
+    s.hold_to(None);
+    run(&mut s, "transport.stop", json!({}));
+    assert!(s.take_grants.is_some(), "a Stop while Record is armed keeps the take's folders");
+    assert!(s.take_file().is_err_and(|e| e.to_string().contains("outside the write root")), "the capture is refused outside them");
+    assert!(!outside.join("recordings").exists(), "nothing is written there");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Jump, Stop, Pause and Record, in the order a user makes them. The app has no command apart from Stop to pause, so Pause is
+/// a Stop here. The confined Play and Jump hold the take to its folders, and an unconfined arm of Record does not widen them.
+#[test]
+fn a_jump_stop_pause_and_record_sequence_keeps_the_take_in_the_confined_folders() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let (inside, outside) = (dir.join("sequence-inside"), dir.join("sequence-outside"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let mut s = Session { path: Some(outside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    run(&mut s, "marker.add", json!({"tick": 960, "kind": "record"}));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&inside)).unwrap()));
+    run(&mut s, "transport.record", json!({"on": true, "play": false}));
+    run(&mut s, "options.recordAudio", json!({"on": true}));
+    run(&mut s, "transport.play", json!({}));
+    run(&mut s, "transport.toMarker", json!({"delta": 1}));
+    s.hold_to(None);
+    run(&mut s, "transport.stop", json!({}));
+    assert!(s.take_grants.is_some(), "Stop with Record armed keeps the folders of the confined play and jump");
+    run(&mut s, "transport.record", json!({"on": true, "play": false}));
+    assert!(s.take_grants.is_some(), "an unconfined arm of Record does not widen them");
+    assert!(s.take_file().is_err_and(|e| e.to_string().contains("outside the write root")), "the capture is refused outside them");
+    assert!(!outside.join("recordings").exists(), "nothing is written there");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Arming Record holds the take it will make to the folders of the command that armed it.
 #[test]
 fn arming_record_holds_the_take_to_the_folders_of_the_command_that_armed_it() {

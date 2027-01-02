@@ -2222,6 +2222,29 @@ mod tests {
 
     /// A pattern render that leaves out an installed instrument says so in what it returns, with the audio it makes:
     /// the instrument's channel is silent in that audio.
+    /// A freeze and a consolidate say which instrument they left out, as a pattern render does.
+    #[test]
+    fn a_freeze_and_a_consolidate_say_which_instrument_they_left_out() {
+        let dir = temp("bounce-warning");
+        let cases = [("playlist.freezeTrack", json!({"track": 0, "tail": 0})), ("playlist.consolidate", json!({"track": 0, "clips": [0], "effects": true}))];
+        for (id, params) in cases {
+            let mut s = Session::default();
+            run(&mut s, "file.openDemo", json!({}));
+            lead(&mut s, true);
+            run(&mut s, "playlist.addClip", json!({"track": 0, "start": 0}));
+            let mut params = params;
+            if id == "playlist.consolidate" {
+                params["clips"] = json!([s.project.clips.len() - 1]);
+            }
+            s.path = Some(dir.join("song.loopproj").to_str().unwrap().to_owned());
+            let out = run(&mut s, id, params);
+            let text = out["warnings"].to_string();
+            assert!(text.contains("Lead") && text.contains("Surge XT"), "{id}: {out}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A pattern render says which instrument it left out, when the instrument does not load here.
     #[test]
     fn a_pattern_render_says_which_instrument_it_left_out() {
         let dir = temp("pattern-warning");

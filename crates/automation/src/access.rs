@@ -20,6 +20,24 @@ impl Scoped {
     }
 }
 
+/// Parameter names that name a file or folder. A request may hold one only at the top level, where a command takes it and
+/// [`check`] resolves it (see [`PATHS`]); anywhere else, it is refused, so a command cannot read or write a path this check
+/// never saw.
+const FILE_KEYS: &[&str] =
+    &["path", "sample", "soundfont", "folder", "out", "file", "dir", "output", "backup_folder", "plugin_folders", "add", "recent_projects"];
+
+/// The first of [`FILE_KEYS`] in `value` that is not a top-level path [`check`] resolves, at any depth.
+fn unchecked_file_key(value: &Value, top_level: bool) -> Option<&'static str> {
+    match value {
+        Value::Object(map) => map.iter().find_map(|(key, inner)| match FILE_KEYS.iter().copied().find(|file| *file == key.as_str()) {
+            Some(file) if !(top_level && PATHS.iter().any(|(checked, _)| *checked == file)) => Some(file),
+            _ => unchecked_file_key(inner, false),
+        }),
+        Value::Array(items) => items.iter().find_map(|item| unchecked_file_key(item, false)),
+        _ => None,
+    }
+}
+
 /// The parameters that [`check`] takes for the paths of files or folders.
 const PATHS: [(&str, Access); 5] =
     [("path", Access::Read), ("soundfont", Access::Read), ("sample", Access::Read), ("folder", Access::Read), ("out", Access::Write)];
@@ -82,6 +100,10 @@ fn clears(id: &str, key: &str) -> bool {
 
 /// Whether an agent held to `roots` may run command `id` with `params`.
 pub fn check(roots: &Roots, id: &str, params: &Value) -> Result<(), String> {
+    // These commands match a stored name or index and never open a file, so their keys are not paths.
+    if matches!(id, "browser.removeFolder" | "plugin.addInstalled") {
+        return Ok(());
+    }
     let write =
         id.starts_with("file.export") || matches!(id, "file.save" | "file.saveAs" | "ui.screenshot" | "preset.save" | "channel.saveState" | "mixer.saveState");
     if matches!(id, "file.save" | "file.saveAs") && !params["path"].is_string() {
@@ -112,6 +134,9 @@ pub fn check(roots: &Roots, id: &str, params: &Value) -> Result<(), String> {
             roots.check(Path::new(path), access).map_err(|e| e.to_string())?;
         }
     }
+    if let Some(file) = unchecked_file_key(params, true) {
+        return Err(format!("{id} may not take '{file}' here: a file key is checked only at the top level, where the command takes it"));
+    }
     Ok(())
 }
 
@@ -121,8 +146,27 @@ mod tests {
     use crate::Headless;
     use loopcraft_engine::Session;
 
-    /// A confined agent may search its library (the search lists only what its read roots hold) and clear an impulse
-    /// response with an empty `sample`, but an empty path that names a file is still refused.
+    /// A file key is checked only where a command takes it at the top level. One that a request holds anywhere else is
+    /// refused, while an empty sample, a search and the commands that match stored names pass.
+    #[test]
+    fn a_file_key_elsewhere_in_a_request_is_refused_and_valid_keys_pass() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-automation-{}-file-keys", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = Roots::required(std::slice::from_ref(&dir), std::slice::from_ref(&dir)).unwrap();
+        assert!(check(&roots, "file.open", &json!({"path": &dir})).is_ok(), "a top-level path in the roots");
+        assert!(check(&roots, "file.open", &json!({"path": &dir, "backup_folder": "/etc"})).is_err(), "an unchecked top-level key");
+        assert!(check(&roots, "transport.tempo", &json!({"bpm": 99, "nested": {"sample": "/etc/x.wav"}})).is_err(), "a key nested in a request");
+        assert!(check(&roots, "transport.tempo", &json!({"bpm": 99, "items": [{"folder": "/etc"}]})).is_err(), "a key inside a list");
+        assert!(check(&roots, "mixer.effect", &json!({"insert": 1, "slot": 0, "sample": ""})).is_ok(), "an empty sample clears an impulse response");
+        assert!(check(&roots, "browser.search", &json!({"query": "kick", "limit": 5})).is_ok(), "a search takes no path");
+        assert!(check(&roots, "plugin.addInstalled", &json!({"plugin": 2, "path": "stored name"})).is_ok(), "a stored name is not a path");
+        assert!(check(&roots, "browser.removeFolder", &json!({"path": "stored name"})).is_ok(), "a removed folder is matched by its stored name");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A confined agent may search its library and clear an impulse response with an empty `sample`, but an empty path that
+    /// names a file is still refused.
     #[test]
     fn a_confined_agent_may_search_and_clear_an_impulse_response() {
         let dir = std::env::temp_dir().join(format!("loopcraft-automation-{}-empty-path", std::process::id()));
