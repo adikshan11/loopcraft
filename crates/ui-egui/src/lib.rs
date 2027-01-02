@@ -5018,9 +5018,15 @@ mod tests {
         assert!(app.session.project.clips.is_empty());
     }
 
-    /// Record armed, the option on, and the transport as given: one frame of the recording logic.
+    /// Record armed, the option on, and the transport as given: one frame of the recording logic. The session's own
+    /// state follows, as the desktop's does: Record is armed in the session and the renderer plays or stops, since a
+    /// capture starts only while playback runs.
     fn frame(app: &mut LoopcraftApp, playing: bool) {
         app.recording = true;
+        app.session.live.armed = true;
+        let command = if playing { "transport.play" } else { "transport.stop" };
+        app.session.execute(command, &json!({})).unwrap();
+        app.session.live.armed = true;
         app.transport.playing = playing;
         app.record_audio();
     }
