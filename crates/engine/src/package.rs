@@ -626,7 +626,17 @@ pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> 
     // been removed, and this open made a new one by the same name.
     s.forget_files(&unpacked);
     // Save asks for a place: the package itself is not a project file to overwrite.
-    let warnings = s.replace_project(project, None)?;
+    // A take that began while the package was read can refuse the replacement now: what was unpacked stays where it is, and
+    // the refusal says where.
+    let warnings = match s.replace_project(project, None) {
+        Ok(warnings) => warnings,
+        Err(e) => {
+            return Err(match &folder {
+                Some(folder) => Error::Io(format!("{e}; what it unpacked is left in {folder}")),
+                None => e,
+            });
+        }
+    };
     Ok(json!({"folder": folder, "samples": unpacked.len(), "warnings": warnings}))
 }
 

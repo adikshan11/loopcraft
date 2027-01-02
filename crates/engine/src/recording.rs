@@ -995,6 +995,12 @@ impl Session {
         input: (usize, usize),
         name: impl Fn(u32) -> String,
     ) -> std::result::Result<(Vec<Kept>, String), String> {
+        // The project reads the take's file back, under the grants held now. A folder a confined command narrowed out is not
+        // read into it: the file stays where it was captured, kept there, and the caller says where.
+        if let Err(e) = self.may_read(capture.path()) {
+            capture.kept = true;
+            return Err(format!("{}: {e}", capture.path().display()));
+        }
         let channels = usize::from(capture.channels.max(1));
         // Its sampler plays the inputs the take was made of, and those alone (all of them as they
         // are: the first two, as any file's).
@@ -1186,6 +1192,27 @@ mod tests {
         s.hold_to(Some(Roots::default()));
         assert!(s.take_dir(None).is_err(), "no folder is held: refused");
         assert!(!recordings.exists(), "nothing is written while the take is refused");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A take whose folders a confined command narrowed out is not read back into the project: it stays where it was
+    /// captured, kept there, and the error says where.
+    #[test]
+    fn a_take_narrowed_out_of_reach_is_not_played_back_and_stays_where_it_was_captured() {
+        let (mut s, dir) = session("narrowed-capture");
+        let (inside, other) = (dir.join("inside"), dir.join("other"));
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        s.path = Some(inside.join("song.loopproj").to_str().unwrap().to_owned());
+        s.hold_to(Some(Roots::new(std::slice::from_ref(&dir), std::slice::from_ref(&inside)).unwrap()));
+        let mut capture = s.take_file().unwrap();
+        capture.begin(1, 8000);
+        capture.write(&[0.5; 800]);
+        let audio = capture.read().unwrap();
+        s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+        let err = s.commit_captured_take(audio, 0, &Take::default(), &mut capture).unwrap_err().to_string();
+        assert!(err.contains("Nor could the take be played") && err.contains("outside the read root"), "{err}");
+        assert!(capture.path().is_file(), "the take is still on disk where it was captured");
         std::fs::remove_dir_all(&dir).ok();
     }
 

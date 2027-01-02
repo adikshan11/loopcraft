@@ -1250,11 +1250,11 @@ impl Session {
 
     /// Tells the session whether the desktop has a take open, whose capture is still to be committed to the project it
     /// started in. A confined session refuses to replace the project meanwhile. Once the take is over with Record
-    /// disarmed, the folders it was held to go with it.
+    /// disarmed, the folders it was held to go with it, unless playback still runs: a Record marker ahead can start a take.
     pub fn set_take_open(&mut self, open: bool) {
         let was_open = std::mem::replace(&mut self.take_open, open);
-        // A take that was open and is now over, with Record disarmed, lets its folders go.
-        if was_open && !open && !self.live.armed {
+        // A take that was open and is now over, with Record disarmed and playback stopped, lets its folders go.
+        if was_open && !open && !self.live.armed && !self.with_renderer(|r| r.playing) {
             self.take_grants = None;
         }
     }
@@ -1539,8 +1539,9 @@ impl Session {
         let result = self.run(id, params);
         let now = self.reach();
         // Disarming Record ends the take's folders: the folders it was held to go with it. A pause or a seek keeps them.
-        // An open desktop take keeps them too, since its commit writes under them (see `take_held_to`).
-        if armed && !self.live.armed && !self.take_open {
+        // An open desktop take keeps them too, since its commit writes under them (see `take_held_to`). So does playback
+        // that still runs: a Record marker it reaches can arm Record again and start a take, which must stay held. A stop ends them.
+        if armed && !self.live.armed && !self.take_open && !now.playing {
             self.take_grants = None;
         }
         if !recorded && self.recording_plan().is_some_and(|plan_now| Some(plan_now) != plan) {

@@ -497,7 +497,11 @@ fn a_bundle_whose_loader_file_is_a_link_out_of_the_roots_is_refused(folders: &Fo
     let refused = s.execute("channel.loadState", &json!({"channel": 0, "path": &state}));
     assert!(refused.unwrap_err().to_string().contains("outside the read root"), "a bundle whose loader is a link out of the roots is refused");
     assert!(s.project == before, "the channel is kept");
-    assert_eq!((loads(&s, &bundle), loads(&s, far)), (0, 0), "neither the bundle nor its link's target is loaded");
+    // `loads` clears the records it reads, so both paths are counted from one read of them.
+    settle(&s);
+    let loaded = std::mem::take(&mut *LOADED.lock().unwrap_or_else(PoisonError::into_inner));
+    let count = |path: &Path| loaded.iter().filter(|loaded| Path::new(loaded) == path).count();
+    assert_eq!((count(&bundle), count(far)), (0, 0), "neither the bundle nor its link's target is loaded");
 }
 
 /// Without links to a loader file there is nothing to check on this platform.

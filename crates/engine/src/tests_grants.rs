@@ -1393,6 +1393,35 @@ fn a_take_narrowed_by_a_seek_survives_a_plain_stop_and_a_play() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Record disarmed while playback still runs keeps the folders a confined seek narrowed the takes to: playback can reach a
+/// Record marker that arms Record again and starts a take. A stop with Record off lets the folders go.
+#[test]
+fn a_disarm_while_playback_runs_keeps_the_folders_the_takes_are_held_to() {
+    crate::scope::isolate();
+    let dir = autosave::data_dir().unwrap();
+    let (inside, other) = (dir.join("inside"), dir.join("other"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut s = Session { path: Some(inside.join("song.loopproj").to_str().unwrap().to_owned()), ..Session::default() };
+    run(&mut s, "marker.add", json!({"tick": 960, "kind": "record"}));
+    run(&mut s, "options.recordAudio", json!({"on": true}));
+    s.hold_to(Some(Roots::new(&[], &[inside.clone(), other.clone()]).unwrap()));
+    run(&mut s, "transport.play", json!({}));
+    s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+    run(&mut s, "transport.seek", json!({"tick": 1600}));
+    s.hold_to(None);
+    let held = |s: &Session| s.recording_grants().map(|grants| grants.write().to_vec());
+    let narrowed = held(&s);
+    assert!(narrowed.as_ref().is_some_and(|write| !write.is_empty()), "the seek narrowed the takes: {narrowed:?}");
+    run(&mut s, "transport.record", json!({"on": true}));
+    run(&mut s, "transport.record", json!({"on": false}));
+    assert!(s.with_renderer(|r| r.playing), "playback still runs");
+    assert_eq!(held(&s), narrowed, "disarmed while playback runs, the takes stay held to the seek's folders");
+    run(&mut s, "transport.stop", json!({}));
+    assert!(held(&s).is_none(), "a stop with Record off lets the takes go");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A project that replaces the one a take was narrowed in starts its takes free of the old folders: a confined seek had
 /// narrowed the take to its folder, and the replacement clears that.
 #[test]
