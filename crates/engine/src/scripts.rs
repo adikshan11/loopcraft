@@ -485,6 +485,8 @@ fn source(s: &Session, p: &Value) -> Result<String> {
 
 /// Runs the script that `p` names (its text, a file, or a saved name). All or nothing: when a line fails, the project,
 /// its file, history, sample files, track armed state and queued jump go back to what they were before the script ran.
+/// The rollback covers the cached samples and the session's state only: a file a command already wrote to disk (an export
+/// over an existing sample file, for one) stays written when a later line fails.
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let text = source(s, p)?;
     let typed = flag(p, "typed")? == Some(true);

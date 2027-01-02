@@ -1253,8 +1253,9 @@ impl Session {
     /// disarmed, the folders it was held to go with it, unless playback still runs: a Record marker ahead can start a take.
     pub fn set_take_open(&mut self, open: bool) {
         let was_open = std::mem::replace(&mut self.take_open, open);
-        // A take that was open and is now over, with Record disarmed and playback stopped, lets its folders go.
-        if was_open && !open && !self.live.armed && !self.with_renderer(|r| r.playing) {
+        // A take that was open and is now over, with Record disarmed, playback stopped and no Record marker still ahead
+        // to start one, lets its folders go.
+        if was_open && !open && !self.live.armed && !self.with_renderer(|r| r.playing || r.record_pending()) {
             self.take_grants = None;
         }
     }

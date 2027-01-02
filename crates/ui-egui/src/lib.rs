@@ -1174,7 +1174,9 @@ impl LoopcraftApp {
             self.end_take();
         } else if !self.session.song_mode {
             self.status = "Audio is recorded into the playlist: switch to song mode (L)".into();
-        } else if self.recorder.is_some() {
+        } else if self.recorder.is_some() && self.session.live.armed && self.session.record_audio && self.session.with_renderer(|r| r.playing) {
+            // (`want` came from the frame's snapshot, taken before this frame's control requests ran: a Stop or a disarm
+            // since then must not start a capture under grants that are already let go. The frame after sees it.)
             match self.start_capture() {
                 // Read once the device is open: opening it takes a moment, and the song plays on.
                 Ok(()) => {
