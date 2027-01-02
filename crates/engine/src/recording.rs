@@ -1209,10 +1209,14 @@ mod tests {
         capture.begin(1, 8000);
         capture.write(&[0.5; 800]);
         let audio = capture.read().unwrap();
+        // A confined command narrows the takes to `other` while the take is open: the commit keeps that narrowing.
         s.hold_to(Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap()));
+        s.take_grants = Some(Roots::new(&[], std::slice::from_ref(&other)).unwrap());
+        let path = capture.path().to_path_buf();
         let err = s.commit_captured_take(audio, 0, &Take::default(), &mut capture).unwrap_err().to_string();
         assert!(err.contains("Nor could the take be played") && err.contains("outside the read root"), "{err}");
-        assert!(capture.path().is_file(), "the take is still on disk where it was captured");
+        drop(capture);
+        assert!(path.is_file(), "the take is still on disk where it was captured, after its capture is let go");
         std::fs::remove_dir_all(&dir).ok();
     }
 

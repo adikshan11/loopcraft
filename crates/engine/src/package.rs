@@ -624,6 +624,8 @@ pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> 
     drop(bytes);
     // A path read before in this session may hold other bytes now: the folder it was in can have
     // been removed, and this open made a new one by the same name.
+    // (The bank as it was before, so that a refused replacement leaves the project its samples: see `forget_files`.)
+    let bank_before = s.bank.clone();
     s.forget_files(&unpacked);
     // Save asks for a place: the package itself is not a project file to overwrite.
     // A take that began while the package was read can refuse the replacement now: what was unpacked stays where it is, and
@@ -631,6 +633,7 @@ pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> 
     let warnings = match s.replace_project(project, None) {
         Ok(warnings) => warnings,
         Err(e) => {
+            s.bank = bank_before;
             return Err(match &folder {
                 Some(folder) => Error::Io(format!("{e}; what it unpacked is left in {folder}")),
                 None => e,
