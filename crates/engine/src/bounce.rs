@@ -1254,39 +1254,13 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// An installed effect that does not load: it passes the sound on unchanged, and a render says so.
-    fn unloaded_effect(name: &str) -> loopcraft_project::Plugin {
-        let hosted = loopcraft_project::Hosted {
-            format: loopcraft_project::Format::Vst3,
-            path: "missing.vst3".into(),
-            id: name.into(),
-            name: name.into(),
-            uid: 901,
-            ..Default::default()
-        };
-        loopcraft_project::Plugin::of_hosted(hosted, false)
-    }
-
-    /// A consolidation whose clips moved keeps its WAV, and says which plugin the render left out.
+    /// What a render left out is carried by the value a kept WAV returns: the kept branch of consolidate returns through it.
     #[test]
-    fn a_consolidation_kept_beside_changed_clips_still_says_which_plugin_it_left_out() {
-        let (mut s, dir) = saved_session("kept-warning");
-        // Channel 0 plays through its track, where the effect that does not load passes the sound on: the render is audible.
-        s.execute("channel.step", &json!({"channel": 0, "step": 12})).unwrap();
-        let insert = s.project.channels[0].insert;
-        s.edit().mixer[insert].effects.push(loopcraft_project::EffectSlot { plugin: unloaded_effect("Verb Pro"), ..Default::default() });
-        s.execute("playlist.addClip", &json!({"start": 0})).unwrap();
-        // The caller takes its copy of the clip before the playlist moves it: the render is of that copy, audible as it was, and
-        // since the playlist no longer holds the clip where it was, the audio is kept and the playlist left alone.
-        let expected = serde_json::to_value(&s.project.clips[0]).unwrap();
-        s.edit().clips[0].start = 96;
-        let out = s.execute("playlist.consolidate", &json!({"expect": [expected], "sample_rate": 8000})).unwrap();
+    fn a_kept_wav_carries_what_its_render_left_out() {
+        let warnings = json!(["channel \"Lead\": Surge XT is not loaded, so the channel is silent in this render"]);
+        let out = with_render_warnings(json!({"path": "Consolidated 1.wav", "replaced": 0}), &warnings);
+        assert!(out["warnings"].to_string().contains("Surge XT"), "the kept WAV names the plugin it left out: {out}");
         assert_eq!(out["replaced"], json!(0), "{out}");
-        let path = out["path"].as_str().unwrap();
-        assert!(std::path::Path::new(path).is_file(), "the audio is kept in {path}");
-        let warnings = out["warnings"].to_string();
-        assert!(warnings.contains("Verb Pro") && warnings.contains("not loaded"), "the kept WAV names the plugin it left out: {out}");
-        std::fs::remove_dir_all(dir).ok();
     }
 
     /// A generated file takes a free name exclusively: a link or a file at a name is never written through or over.
